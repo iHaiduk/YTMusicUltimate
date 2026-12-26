@@ -9,7 +9,15 @@ typedef NS_ENUM(NSInteger, YTMURepeatMode) {
     YTMURepeatOne = 2,
 };
 
-@interface YTMUOfflinePlayerViewController ()
+// Playback arbitration with the app's own player (hooked in
+// SleepTimer.x): whoever starts last pauses the other, so two
+// players never sound at once.
+static NSString * const YTMUOfflinePlaybackStartedNotification = @"YTMUOfflinePlaybackStarted";
+static NSString * const YTMUMainPlaybackStartedNotification = @"YTMUMainPlaybackStarted";
+
+static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
+
+@interface YTMUOfflinePlayerViewController () <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic) NSInteger index;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *order; // play order of queue indices
@@ -30,18 +38,43 @@ typedef NS_ENUM(NSInteger, YTMURepeatMode) {
 @property (nonatomic, strong) UIButton *repeatButton;
 @property (nonatomic) BOOL scrubbing;
 @property (nonatomic, strong) NSMutableArray *remoteTargets;
+@property (nonatomic, strong) UIView *miniView;
+@property (nonatomic, strong) UIImageView *miniArtworkView;
+@property (nonatomic, strong) UILabel *miniTitleLabel;
+@property (nonatomic, strong) UILabel *miniArtistLabel;
+@property (nonatomic, strong) UIButton *miniPlayButton;
+@property (nonatomic) BOOL minimized;
+@property (nonatomic) BOOL stopped;
+@property (nonatomic) NSTimeInterval lastOfflineStart;
+@property (nonatomic, strong) id mainPlaybackObserver;
 @end
 
 @implementation YTMUOfflinePlayerViewController
 
++ (instancetype)activePlayer { return YTMUActiveOfflinePlayer; }
+
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if (YTMUActiveOfflinePlayer && YTMUActiveOfflinePlayer != self) {
+        [YTMUActiveOfflinePlayer stopAndDismiss];
+    }
+    YTMUActiveOfflinePlayer = self;
+    __weak typeof(self) weakSelf = self;
+    self.mainPlaybackObserver = [[NSNotificationCenter defaultCenter]
+        addObserverForName:YTMUMainPlaybackStartedNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) { [weakSelf mainPlaybackStarted]; }];
     self.view.backgroundColor = [UIColor colorWithWhite:0.04 alpha:1.0];
     self.index = MIN(MAX(self.startIndex, 0), MAX((NSInteger)self.queueFiles.count - 1, 0));
     [self rebuildOrderKeepingCurrent];
     [self buildUI];
     [self setupRemoteCommands];
     [self playCurrent];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleMinimizePan:)];
+    pan.delegate = self;
+    [self.view addGestureRecognizer:pan];
     self.progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                             target:self
                                                           selector:@selector(updateProgress)
@@ -49,16 +82,18 @@ typedef NS_ENUM(NSInteger, YTMURepeatMode) {
                                                            repeats:YES];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    self.minimized = NO;
+    [self.miniView removeFromSuperview];
+    [self updatePlayButton];
+    [self updateProgress];
+}
+
 - (void)dealloc {
     [self.progressTimer invalidate];
-    if (self.endObserver) [[NSNotificationCenter defaultCenter] removeObserver:self.endObserver];
-    MPRemoteCommandCenter *center = [MPRemoteCommandCenter sharedCommandCenter];
-    NSArray<MPRemoteCommand *> *commands = @[center.playCommand, center.pauseCommand,
-        center.togglePlayPauseCommand, center.nextTrackCommand,
-        center.previousTrackCommand, center.changePlaybackPositionCommand];
-    for (MPRemoteCommand *command in commands) {
-        for (id target in self.remoteTargets) [command removeTarget:target];
-    }
+    [self teardownRemoteAndObservers];
+    if (YTMUActiveOfflinePlayer == self) YTMUActiveOfflinePlayer = nil;
 }
 
 #pragma mark - UI
@@ -236,9 +271,68 @@ typedef NS_ENUM(NSInteger, YTMURepeatMode) {
                             (long)(self.orderPosition + 1),
                             (unsigned long)self.queueFiles.count];
     self.slider.value = 0;
+    [self startPlayback];
+    [self updateMiniPlayer];
+}
+
+// Single entry point for (re)starting offline playback: tells the
+// app's own player to pause (SleepTimer.x observes this).
+- (void)startPlayback {
+    if (self.stopped) return;
+    [self setRemoteCommandsEnabled:YES];
+    self.lastOfflineStart = [NSDate timeIntervalSinceReferenceDate];
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:YTMUOfflinePlaybackStartedNotification object:nil];
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    [session setCategory:AVAudioSessionCategoryPlayback error:nil];
+    [session setActive:YES error:nil];
     [self.player play];
     [self updatePlayButton];
     [self updateNowPlaying];
+    [self updateMiniPlayer];
+}
+
+- (void)mainPlaybackStarted {
+    // The app's player started: pause ours. The grace window covers
+    // main-player time ticks already in flight when we started and
+    // paused it, so we never pause ourselves.
+    if (self.player.rate <= 0) return;
+    if ([NSDate timeIntervalSinceReferenceDate] - self.lastOfflineStart < 3) return;
+    [self.player pause];
+    // Main player owns Now Playing and remote commands now; ours
+    // must not fight it on the lock screen.
+    [self setRemoteCommandsEnabled:NO];
+    [self updatePlayButton];
+    [self updateMiniPlayer];
+}
+
+- (void)setRemoteCommandsEnabled:(BOOL)enabled {
+    MPRemoteCommandCenter *center = [MPRemoteCommandCenter sharedCommandCenter];
+    center.playCommand.enabled = enabled;
+    center.pauseCommand.enabled = enabled;
+    center.togglePlayPauseCommand.enabled = enabled;
+    center.nextTrackCommand.enabled = enabled;
+    center.previousTrackCommand.enabled = enabled;
+    center.changePlaybackPositionCommand.enabled = enabled;
+}
+
+- (void)teardownRemoteAndObservers {
+    MPRemoteCommandCenter *center = [MPRemoteCommandCenter sharedCommandCenter];
+    NSArray<MPRemoteCommand *> *commands = @[center.playCommand, center.pauseCommand,
+        center.togglePlayPauseCommand, center.nextTrackCommand,
+        center.previousTrackCommand, center.changePlaybackPositionCommand];
+    for (MPRemoteCommand *command in commands) {
+        for (id target in self.remoteTargets) [command removeTarget:target];
+    }
+    self.remoteTargets = nil;
+    if (self.endObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self.endObserver];
+        self.endObserver = nil;
+    }
+    if (self.mainPlaybackObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self.mainPlaybackObserver];
+        self.mainPlaybackObserver = nil;
+    }
 }
 
 - (void)advanceBy:(NSInteger)delta wrap:(BOOL)wrap {
@@ -250,6 +344,7 @@ typedef NS_ENUM(NSInteger, YTMURepeatMode) {
             [self.player seekToTime:kCMTimeZero];
             [self updatePlayButton];
             [self updateNowPlaying];
+            [self updateMiniPlayer];
             return;
         }
         next = (next + (NSInteger)self.order.count) % (NSInteger)self.order.count;
@@ -260,10 +355,10 @@ typedef NS_ENUM(NSInteger, YTMURepeatMode) {
 }
 
 - (void)trackEnded {
+    if (self.stopped) return;
     if (self.repeatMode == YTMURepeatOne) {
         [self.player seekToTime:kCMTimeZero];
-        [self.player play];
-        [self updateNowPlaying];
+        [self startPlayback];
         return;
     }
     // Autoplay next; at the end of the queue stop unless repeat-all.
@@ -272,21 +367,212 @@ typedef NS_ENUM(NSInteger, YTMURepeatMode) {
 
 #pragma mark - Controls
 
-- (void)closeTapped {
+// Chevron / swipe down: minimize to the mini player, playback keeps
+// going. Stopping is explicit, on the mini player.
+- (void)closeTapped { [self minimize]; }
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldReceiveTouch:(UITouch *)touch {
+    return ![touch.view isKindOfClass:[UIControl class]];
+}
+
+- (void)handleMinimizePan:(UIPanGestureRecognizer *)pan {
+    CGPoint translation = [pan translationInView:self.view];
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        CGFloat offset = MAX(translation.y, 0);
+        self.view.transform = CGAffineTransformMakeTranslation(0, offset);
+    } else if (pan.state == UIGestureRecognizerStateEnded ||
+               pan.state == UIGestureRecognizerStateCancelled ||
+               pan.state == UIGestureRecognizerStateFailed) {
+        CGFloat velocity = [pan velocityInView:self.view].y;
+        if (translation.y > 100 || (translation.y > 20 && velocity > 800)) {
+            self.view.transform = CGAffineTransformIdentity;
+            [self minimize];
+        } else {
+            [UIView animateWithDuration:0.2 animations:^{
+                self.view.transform = CGAffineTransformIdentity;
+            }];
+        }
+    }
+}
+
+- (void)minimize {
+    self.minimized = YES;
+    // Dismiss the whole modal chain (player, downloads, settings) so
+    // the mini player lands on the app itself, like the original
+    // app's now-playing bar. Playback is untouched.
+    UIViewController *root = [self keyWindow].rootViewController;
+    if (root.presentedViewController) {
+        __weak typeof(self) weakSelf = self;
+        [root dismissViewControllerAnimated:YES completion:^{
+            [weakSelf showMiniPlayer];
+        }];
+    } else if (self.presentingViewController) {
+        __weak typeof(self) weakSelf = self;
+        [self dismissViewControllerAnimated:YES completion:^{
+            [weakSelf showMiniPlayer];
+        }];
+    } else {
+        [self showMiniPlayer];
+    }
+}
+
+- (void)stopAndDismiss {
+    BOOL wasPlaying = self.player.rate > 0;
+    self.stopped = YES;
     [self.progressTimer invalidate];
+    self.progressTimer = nil;
+    [self teardownRemoteAndObservers];
     [self.player pause];
-    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
-    [[AVAudioSession sharedInstance] setActive:NO
-                                   withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
-                                         error:nil];
-    [self dismissViewControllerAnimated:YES completion:nil];
+    if (wasPlaying) {
+        [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
+        [[AVAudioSession sharedInstance] setActive:NO
+                                       withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                             error:nil];
+    }
+    [self.miniView removeFromSuperview];
+    self.minimized = NO;
+    // Dismiss only ourselves: dismissing with something presented
+    // above us would close that chain too (e.g. a newer player).
+    if (self.presentingViewController && !self.presentedViewController) {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
+    if (YTMUActiveOfflinePlayer == self) YTMUActiveOfflinePlayer = nil;
+}
+
+#pragma mark - Mini player
+
+- (UIWindow *)keyWindow {
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if (window.isKeyWindow) return window;
+    }
+    return [UIApplication sharedApplication].windows.firstObject;
+}
+
+- (void)buildMiniPlayerIfNeeded {
+    if (self.miniView) return;
+    UIView *view = [[UIView alloc] init];
+    view.backgroundColor = [[UIColor colorWithWhite:0.12 alpha:1.0] colorWithAlphaComponent:0.98];
+    view.layer.cornerRadius = 12;
+    view.layer.shadowColor = [UIColor blackColor].CGColor;
+    view.layer.shadowOpacity = 0.35;
+    view.layer.shadowRadius = 8;
+    view.layer.shadowOffset = CGSizeMake(0, 2);
+    view.translatesAutoresizingMaskIntoConstraints = NO;
+    view.accessibilityIdentifier = @"YTMUOfflineMiniPlayer";
+
+    self.miniArtworkView = [[UIImageView alloc] init];
+    self.miniArtworkView.contentMode = UIViewContentModeScaleAspectFill;
+    self.miniArtworkView.clipsToBounds = YES;
+    self.miniArtworkView.layer.cornerRadius = 6;
+    self.miniArtworkView.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1.0];
+    self.miniArtworkView.userInteractionEnabled = NO;
+    self.miniArtworkView.translatesAutoresizingMaskIntoConstraints = NO;
+    [view addSubview:self.miniArtworkView];
+
+    self.miniTitleLabel = [self labelWithSize:14 weight:UIFontWeightSemibold alpha:1.0];
+    self.miniTitleLabel.textAlignment = NSTextAlignmentLeft;
+    self.miniTitleLabel.userInteractionEnabled = NO;
+    self.miniArtistLabel = [self labelWithSize:12 weight:UIFontWeightRegular alpha:0.65];
+    self.miniArtistLabel.textAlignment = NSTextAlignmentLeft;
+    self.miniArtistLabel.userInteractionEnabled = NO;
+    [view addSubview:self.miniTitleLabel];
+    [view addSubview:self.miniArtistLabel];
+
+    self.miniPlayButton = [self iconButton:@"pause.fill" size:22 action:@selector(playPauseTapped)];
+    UIButton *next = [self iconButton:@"forward.fill" size:20 action:@selector(nextTapped)];
+    UIButton *close = [self iconButton:@"xmark" size:16 action:@selector(stopAndDismiss)];
+    for (UIButton *button in @[self.miniPlayButton, next, close]) [view addSubview:button];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.miniArtworkView.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:8],
+        [self.miniArtworkView.centerYAnchor constraintEqualToAnchor:view.centerYAnchor],
+        [self.miniArtworkView.widthAnchor constraintEqualToConstant:40],
+        [self.miniArtworkView.heightAnchor constraintEqualToConstant:40],
+        [self.miniTitleLabel.leadingAnchor constraintEqualToAnchor:self.miniArtworkView.trailingAnchor constant:10],
+        [self.miniTitleLabel.topAnchor constraintEqualToAnchor:view.topAnchor constant:8],
+        [self.miniTitleLabel.trailingAnchor constraintEqualToAnchor:self.miniPlayButton.leadingAnchor constant:-8],
+        [self.miniArtistLabel.leadingAnchor constraintEqualToAnchor:self.miniTitleLabel.leadingAnchor],
+        [self.miniArtistLabel.topAnchor constraintEqualToAnchor:self.miniTitleLabel.bottomAnchor constant:1],
+        [self.miniArtistLabel.trailingAnchor constraintEqualToAnchor:self.miniTitleLabel.trailingAnchor],
+        [close.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-6],
+        [close.centerYAnchor constraintEqualToAnchor:view.centerYAnchor],
+        [close.widthAnchor constraintEqualToConstant:32],
+        [close.heightAnchor constraintEqualToConstant:40],
+        [next.trailingAnchor constraintEqualToAnchor:close.leadingAnchor constant:-2],
+        [next.centerYAnchor constraintEqualToAnchor:view.centerYAnchor],
+        [next.widthAnchor constraintEqualToConstant:36],
+        [next.heightAnchor constraintEqualToConstant:40],
+        [self.miniPlayButton.trailingAnchor constraintEqualToAnchor:next.leadingAnchor constant:-2],
+        [self.miniPlayButton.centerYAnchor constraintEqualToAnchor:view.centerYAnchor],
+        [self.miniPlayButton.widthAnchor constraintEqualToConstant:40],
+        [self.miniPlayButton.heightAnchor constraintEqualToConstant:40],
+    ]];
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(expandMiniPlayer)];
+    tap.delegate = self;
+    [view addGestureRecognizer:tap];
+    UISwipeGestureRecognizer *swipeDown = [[UISwipeGestureRecognizer alloc]
+        initWithTarget:self action:@selector(stopAndDismiss)];
+    swipeDown.direction = UISwipeGestureRecognizerDirectionDown;
+    swipeDown.delegate = self;
+    [view addGestureRecognizer:swipeDown];
+
+    [view.heightAnchor constraintEqualToConstant:56].active = YES;
+    self.miniView = view;
+}
+
+- (void)showMiniPlayer {
+    [self buildMiniPlayerIfNeeded];
+    UIWindow *window = [self keyWindow];
+    if (!window) return;
+    if (self.miniView.superview != window) {
+        [self.miniView removeFromSuperview];
+        [window addSubview:self.miniView];
+        [NSLayoutConstraint activateConstraints:@[
+            [self.miniView.leadingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.leadingAnchor constant:8],
+            [self.miniView.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-8],
+            // Above the tab bar, like the original app's mini player.
+            [self.miniView.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-56],
+        ]];
+    }
+    [window bringSubviewToFront:self.miniView];
+    [self updateMiniPlayer];
+}
+
+- (void)updateMiniPlayer {
+    if (!self.miniView) return;
+    self.miniArtworkView.image = self.artworkView.image;
+    self.miniTitleLabel.text = self.titleLabel.text;
+    self.miniArtistLabel.text = self.artistLabel.text;
+    NSString *icon = self.player.rate > 0 ? @"pause.fill" : @"play.fill";
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:22];
+    [self.miniPlayButton setImage:[UIImage systemImageNamed:icon withConfiguration:config]
+                         forState:UIControlStateNormal];
+}
+
+- (void)expandMiniPlayer {
+    if (self.presentingViewController || self.stopped) return;
+    UIViewController *top = [self keyWindow].rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    if (!top || top.transitionCoordinator || top.isBeingDismissed ||
+        [top isKindOfClass:[UIAlertController class]]) return;
+    // Mini stays until viewWillAppear removes it, so a failed
+    // presentation never leaves the player unreachable.
+    self.modalPresentationStyle = UIModalPresentationFullScreen;
+    [top presentViewController:self animated:YES completion:nil];
 }
 
 - (void)playPauseTapped {
-    if (self.player.rate > 0) [self.player pause];
-    else [self.player play];
-    [self updatePlayButton];
-    [self updateNowPlaying];
+    if (self.player.rate > 0) {
+        [self.player pause];
+        [self updatePlayButton];
+        [self updateNowPlaying];
+        [self updateMiniPlayer];
+    } else {
+        [self startPlayback];
+    }
 }
 
 - (void)nextTapped { [self advanceBy:1 wrap:YES]; }
@@ -353,6 +639,7 @@ typedef NS_ENUM(NSInteger, YTMURepeatMode) {
     self.remainingLabel.text = duration > 0
         ? [NSString stringWithFormat:@"-%@", [self timeText:duration - elapsed]] : @"";
     [self updatePlayButton];
+    if (self.minimized) [self updateMiniPlayer];
 }
 
 - (void)scrubStarted { self.scrubbing = YES; }
@@ -396,11 +683,11 @@ typedef NS_ENUM(NSInteger, YTMURepeatMode) {
     __weak typeof(self) weakSelf = self;
     self.remoteTargets = [NSMutableArray array];
     [self.remoteTargets addObject:[center.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
-        [weakSelf.player play]; [weakSelf updatePlayButton]; [weakSelf updateNowPlaying];
+        [weakSelf startPlayback];
         return MPRemoteCommandHandlerStatusSuccess;
     }]];
     [self.remoteTargets addObject:[center.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
-        [weakSelf.player pause]; [weakSelf updatePlayButton]; [weakSelf updateNowPlaying];
+        [weakSelf.player pause]; [weakSelf updatePlayButton]; [weakSelf updateNowPlaying]; [weakSelf updateMiniPlayer];
         return MPRemoteCommandHandlerStatusSuccess;
     }]];
     [self.remoteTargets addObject:[center.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {

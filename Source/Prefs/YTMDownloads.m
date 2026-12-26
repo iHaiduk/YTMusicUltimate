@@ -497,12 +497,21 @@
         YTMUOfflinePlayerViewController *player = [[YTMUOfflinePlayerViewController alloc] init];
         player.queueFiles = [self.audioFiles copy];
         player.startIndex = indexPath.row;
-        __weak typeof(self) weakSelf = self;
+        // Capture values, not self: minimizing the player dismisses
+        // this controller, and the queue must keep playing. The
+        // mutable info dictionaries are shared, so async embedded
+        // metadata still lands in the snapshot.
+        NSURL *folderURL = [self downloadsFolderURL];
+        NSMutableDictionary<NSString *, NSDictionary *> *infoSnapshot =
+            [NSMutableDictionary dictionary];
+        for (NSString *file in player.queueFiles) {
+            infoSnapshot[file] = [self metadataForFile:file];
+        }
         player.infoProvider = ^NSDictionary *(NSString *fileName) {
-            return [weakSelf metadataForFile:fileName];
+            return infoSnapshot[fileName];
         };
         player.fileURLProvider = ^NSURL *(NSString *fileName) {
-            return [[weakSelf downloadsFolderURL] URLByAppendingPathComponent:fileName];
+            return [folderURL URLByAppendingPathComponent:fileName];
         };
         player.modalPresentationStyle = UIModalPresentationFullScreen;
         [self presentViewController:player animated:YES completion:nil];

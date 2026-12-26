@@ -10,4 +10,10 @@
 @property (nonatomic) NSInteger startIndex;
 @property (nonatomic, copy) NSDictionary * (^infoProvider)(NSString *fileName);
 @property (nonatomic, copy) NSURL * (^fileURLProvider)(NSString *fileName);
+// The currently alive offline player (full screen or minimized to the
+// mini player), if any. Minimizing keeps playback running; only an
+// explicit stop on the mini player releases it.
++ (instancetype)activePlayer;
+- (void)minimize;
+- (void)stopAndDismiss;
 @end

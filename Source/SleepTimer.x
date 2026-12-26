@@ -33,6 +33,30 @@ static NSInteger sleepLastMinutes = 0;
 static float sleepOriginalVolume = 0;
 static BOOL sleepVolumeCaptured = NO;
 static NSUInteger sleepGeneration = 0; // invalidates deferred timer scheduling
+// Playback arbitration with the offline (downloaded) player: whoever
+// starts last pauses the other. Names match
+// YTMUOfflinePlayerViewController.m.
+static NSTimeInterval suppressMainStartedUntil = 0;
+static NSTimeInterval lastMainStartedPost = 0;
+
+static void mainPlaybackStartedCheck(void) {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now < suppressMainStartedUntil) return;
+    if (now - lastMainStartedPost < 2) return;
+    lastMainStartedPost = now;
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:@"YTMUMainPlaybackStarted" object:nil];
+}
+
+static void offlinePlaybackStarted(void) {
+    // Grace window: main-player time ticks already in flight must not
+    // be read as "main started" and pause the offline player back.
+    suppressMainStartedUntil = [NSDate timeIntervalSinceReferenceDate] + 3;
+    YTPlayerViewController *player = sleepPlayer;
+    if (player && [player respondsToSelector:@selector(pause)]) {
+        @try { [player pause]; } @catch (NSException *e) {}
+    }
+}
 static NSTimeInterval sleepLastFade = 0;
 
 static YTSingleVideoController *sleepActiveVideo(void) {
@@ -139,17 +163,20 @@ static void sleepPrefsChanged(void) {
 - (void)playbackController:(id)arg1 didActivateVideo:(id)arg2 withPlaybackData:(id)arg3 {
     %orig;
     sleepPlayer = self;
+    mainPlaybackStartedCheck();
 }
 
 - (void)singleVideo:(id)video currentVideoTimeDidChange:(id)time {
     %orig;
     sleepPlayer = self;
+    mainPlaybackStartedCheck();
     if (sleepEndDate) sleepTick();
 }
 
 - (void)potentiallyMutatedSingleVideo:(id)video currentVideoTimeDidChange:(id)time {
     %orig;
     sleepPlayer = self;
+    mainPlaybackStartedCheck();
     if (sleepEndDate) sleepTick();
 }
 %end
@@ -158,6 +185,12 @@ static void sleepPrefsChanged(void) {
     // A leftover value from a previous launch does not arm the timer (see
     // semantics above); only a change from here on does.
     sleepLastMinutes = YTMUInt(@"sleepTimerMinutes");
+    [[NSNotificationCenter defaultCenter] addObserverForName:@"YTMUOfflinePlaybackStarted"
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *note) {
+        offlinePlaybackStarted();
+    }];
     [[NSNotificationCenter defaultCenter] addObserverForName:YTMUPrefsChangedNotification
                                                       object:nil
                                                        queue:nil
