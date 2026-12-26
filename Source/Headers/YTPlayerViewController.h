@@ -12,4 +12,11 @@
 - (NSString *)currentVideoID;
 - (CGFloat)currentVideoMediaTime;
 - (void)skipSegment;
+// Private selectors used by SleepTimer.x / PlaybackRate.x; declarations
+// follow YouMod's Files/Headers/YTPlayerViewController.h (GPLv3). Callers
+// guard with respondsToSelector/@try. activeVideo returns a
+// YTSingleVideoController (volume/setVolume), typed id to avoid a header.
+- (void)pause;
+- (id)activeVideo;
+- (void)setPlaybackRate:(float)rate;
 @end

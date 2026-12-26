@@ -1,0 +1,157 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+
+#import "Headers/YTPlayerViewController.h"
+#import "Utils/YTMUPrefs.h"
+
+// Sleep timer, driven by two prefs (settings UI lives in another module):
+//   sleepTimerMinutes (int)  — countdown length; 0 = off.
+//   sleepTimerFade    (bool) — fade volume out over the last ~10 seconds.
+//
+// Semantics: the countdown runs from the moment the value is set. Changing
+// sleepTimerMinutes (re)starts it, setting 0 cancels it, and when it fires
+// the pref is written back to 0 so the settings UI shows "off" and the same
+// duration can be picked again. It is not restored across app launches: a
+// value left over from a previous session does not arm the timer until the
+// user changes it. Changing any other pref (including sleepTimerFade) does
+// not restart the countdown.
+//
+// Private selectors (pause, activeVideo, volume/setVolume on the single
+// video controller) follow YouMod's Files/SleepTimer.x (GPLv3); every call
+// is respondsToSelector/@try guarded so a YT Music update renaming them
+// degrades to a no-op instead of a crash. No slim-bar UI is ported.
+
+@interface YTSingleVideoController : NSObject
+- (float)volume;
+- (void)setVolume:(float)volume;
+@end
+
+static __weak YTPlayerViewController *sleepPlayer = nil;
+static NSTimer *sleepTickTimer = nil;
+static NSDate *sleepEndDate = nil;
+static NSInteger sleepLastMinutes = 0;
+static float sleepOriginalVolume = 0;
+static BOOL sleepVolumeCaptured = NO;
+
+static YTSingleVideoController *sleepActiveVideo(void) {
+    YTPlayerViewController *player = sleepPlayer;
+    if (!player || ![player respondsToSelector:@selector(activeVideo)]) return nil;
+    @try { return [player activeVideo]; } @catch (NSException *e) { return nil; }
+}
+
+static void sleepRestoreVolume(void) {
+    if (!sleepVolumeCaptured) return;
+    YTSingleVideoController *video = sleepActiveVideo();
+    if (video && [video respondsToSelector:@selector(setVolume:)]) {
+        @try { [video setVolume:sleepOriginalVolume]; } @catch (NSException *e) {}
+    }
+    sleepVolumeCaptured = NO;
+}
+
+static void sleepApplyFade(NSTimeInterval remaining) {
+    YTSingleVideoController *video = sleepActiveVideo();
+    if (!video || ![video respondsToSelector:@selector(volume)]
+        || ![video respondsToSelector:@selector(setVolume:)]) return;
+    @try {
+        if (!sleepVolumeCaptured) {
+            sleepOriginalVolume = [video volume];
+            sleepVolumeCaptured = YES;
+        }
+        float fraction = remaining > 0 ? (float)(remaining / 10.0) : 0;
+        if (fraction > 1) fraction = 1;
+        [video setVolume:sleepOriginalVolume * fraction];
+    } @catch (NSException *e) {}
+}
+
+static void sleepStop(void) {
+    [sleepTickTimer invalidate];
+    sleepTickTimer = nil;
+    sleepEndDate = nil;
+    sleepRestoreVolume();
+}
+
+static void sleepFire(void) {
+    // Silence, pause, then restore volume so the next playback isn't muted
+    // (same order as YouMod's fire).
+    if (sleepVolumeCaptured) sleepApplyFade(0);
+    YTPlayerViewController *player = sleepPlayer;
+    if (player && [player respondsToSelector:@selector(pause)]) {
+        @try { [player pause]; } @catch (NSException *e) {}
+    }
+    sleepStop();
+    // Reflect "off" in settings; the change notification this posts sees
+    // 0 and just records it, it does not re-arm anything.
+    if (YTMUInt(@"sleepTimerMinutes") != 0) YTMUSetObject(@0, @"sleepTimerMinutes");
+    sleepLastMinutes = 0;
+}
+
+static void sleepTick(void) {
+    if (!sleepEndDate) return;
+    NSTimeInterval remaining = [sleepEndDate timeIntervalSinceNow];
+    if (remaining <= 0) {
+        sleepFire();
+        return;
+    }
+    if (remaining <= 10.0 && YTMUBool(@"sleepTimerFade")) sleepApplyFade(remaining);
+}
+
+static void sleepArm(NSInteger minutes) {
+    sleepStop();
+    if (minutes <= 0) return;
+    sleepEndDate = [NSDate dateWithTimeIntervalSinceNow:(NSTimeInterval)minutes * 60.0];
+    // 1s tick on the main run loop (YouMod pattern); the playback-time hooks
+    // below also tick, so expiry/fade stay accurate while the run loop is
+    // suspended (locked screen, background audio).
+    void (^schedule)(void) = ^{
+        sleepTickTimer = [NSTimer timerWithTimeInterval:1.0 repeats:YES
+                                                  block:^(NSTimer *timer) { sleepTick(); }];
+        [[NSRunLoop mainRunLoop] addTimer:sleepTickTimer forMode:NSRunLoopCommonModes];
+    };
+    if ([NSThread isMainThread]) schedule();
+    else dispatch_async(dispatch_get_main_queue(), schedule);
+}
+
+static void sleepPrefsChanged(void) {
+    if (!YTMUEnabled()) {
+        // Master switch off: cancel, and forget the value so re-enabling
+        // the tweak re-arms from the still-set duration.
+        sleepStop();
+        sleepLastMinutes = -1;
+        return;
+    }
+    NSInteger minutes = YTMUInt(@"sleepTimerMinutes");
+    if (minutes == sleepLastMinutes) return;
+    sleepLastMinutes = minutes;
+    sleepArm(minutes);
+}
+
+%hook YTPlayerViewController
+- (void)playbackController:(id)arg1 didActivateVideo:(id)arg2 withPlaybackData:(id)arg3 {
+    %orig;
+    sleepPlayer = self;
+}
+
+- (void)singleVideo:(id)video currentVideoTimeDidChange:(id)time {
+    %orig;
+    sleepPlayer = self;
+    if (sleepEndDate) sleepTick();
+}
+
+- (void)potentiallyMutatedSingleVideo:(id)video currentVideoTimeDidChange:(id)time {
+    %orig;
+    sleepPlayer = self;
+    if (sleepEndDate) sleepTick();
+}
+%end
+
+%ctor {
+    // A leftover value from a previous launch does not arm the timer (see
+    // semantics above); only a change from here on does.
+    sleepLastMinutes = YTMUEnabled() ? YTMUInt(@"sleepTimerMinutes") : -1;
+    [[NSNotificationCenter defaultCenter] addObserverForName:YTMUPrefsChangedNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *note) {
+        sleepPrefsChanged();
+    }];
+}
