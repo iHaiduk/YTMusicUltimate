@@ -199,7 +199,7 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
 }
 
 - (void)updateProgressDialog {
-    if (statistics == nil || self.duration <= 0) return;
+    if (finished || statistics == nil || self.duration <= 0) return;
     int timeInMilliseconds = [statistics getTime];
     if (timeInMilliseconds > 0) {
         double percentage = (timeInMilliseconds / 1000.0) / self.duration;

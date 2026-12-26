@@ -14,6 +14,8 @@
 @property (nonatomic, copy) void (^cancelHandler)(void);
 @property (nonatomic, strong) NSTimer *autoHideTimer;
 @property (nonatomic) NSUInteger visibilityGeneration;
+@property (nonatomic, copy) NSString *terminalJobID;
+@property (nonatomic) NSTimeInterval terminalAt;
 @end
 
 @implementation YTMUDownloadBanner
@@ -47,6 +49,7 @@
     self.iconView = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"arrow.down.circle.fill"]];
     self.iconView.tintColor = [UIColor whiteColor];
     self.iconView.contentMode = UIViewContentModeScaleAspectFit;
+    self.iconView.userInteractionEnabled = NO;
     self.iconView.translatesAutoresizingMaskIntoConstraints = NO;
     [view addSubview:self.iconView];
 
@@ -54,6 +57,7 @@
     self.titleLabel.textColor = [UIColor whiteColor];
     self.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
     self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.titleLabel.userInteractionEnabled = NO;
     self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [view addSubview:self.titleLabel];
 
@@ -61,12 +65,14 @@
     self.subtitleLabel.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.65];
     self.subtitleLabel.font = [UIFont systemFontOfSize:12];
     self.subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.subtitleLabel.userInteractionEnabled = NO;
     self.subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [view addSubview:self.subtitleLabel];
 
     self.progressView = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
     self.progressView.trackTintColor = [[UIColor whiteColor] colorWithAlphaComponent:0.2];
     self.progressView.progressTintColor = [UIColor whiteColor];
+    self.progressView.userInteractionEnabled = NO;
     self.progressView.translatesAutoresizingMaskIntoConstraints = NO;
     [view addSubview:self.progressView];
 
@@ -118,21 +124,23 @@
     if (self.bannerView.superview != window) {
         [self.bannerView removeFromSuperview];
         [window addSubview:self.bannerView];
-        // Above the tab bar / mini player area, below nothing else:
-        // bottom safe area + tab bar height allowance.
+        // Explicit compact height, pinned above tab bar + mini player
+        // so it never covers navigation/player controls. Only the
+        // banner's own bounds receive touches; everything outside it
+        // goes straight to the app underneath.
         [NSLayoutConstraint activateConstraints:@[
             [self.bannerView.leadingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.leadingAnchor constant:12],
             [self.bannerView.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-12],
-            [self.bannerView.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-64],
+            [self.bannerView.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-118],
+            [self.bannerView.heightAnchor constraintEqualToConstant:60],
         ]];
     }
+    if (!self.bannerView.hidden && self.bannerView.superview == window) return;
     [window bringSubviewToFront:self.bannerView];
     self.visibilityGeneration++;
-    if (self.bannerView.hidden) {
-        self.bannerView.hidden = NO;
-        self.bannerView.alpha = 0;
-        self.bannerView.transform = CGAffineTransformMakeTranslation(0, 16);
-    }
+    self.bannerView.hidden = NO;
+    self.bannerView.alpha = 0;
+    self.bannerView.transform = CGAffineTransformMakeTranslation(0, 16);
     [UIView animateWithDuration:0.25 animations:^{
         self.bannerView.alpha = 1;
         self.bannerView.transform = CGAffineTransformIdentity;
@@ -146,6 +154,13 @@
                cancelHandler:(void (^)(void))cancelHandler {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (jobID.length > 0 && [jobID isEqualToString:self.dismissedJobID]) return;
+        // Late progress ticks (FFmpeg statistics, segment callbacks)
+        // must not resurrect the banner after done/error and cancel
+        // its auto-hide. A genuine re-download of the same track
+        // starts later than this window.
+        if ([jobID isEqualToString:self.terminalJobID] &&
+            [NSDate timeIntervalSinceReferenceDate] - self.terminalAt < 10) return;
+        self.visibilityGeneration++; // supersedes any pending auto-hide
         [self.autoHideTimer invalidate];
         self.currentJobID = jobID;
         self.cancelHandler = cancelHandler;
@@ -169,6 +184,9 @@
     dispatch_async(dispatch_get_main_queue(), ^{
         // Completion/error always surfaces, even if progress was swiped away.
         if ([jobID isEqualToString:self.dismissedJobID]) self.dismissedJobID = nil;
+        self.terminalJobID = jobID;
+        self.terminalAt = [NSDate timeIntervalSinceReferenceDate];
+        self.visibilityGeneration++;
         self.currentJobID = jobID;
         self.cancelHandler = nil;
         [self attach];
@@ -178,11 +196,12 @@
         self.progressView.hidden = YES;
         self.cancelButton.hidden = YES;
         [self.autoHideTimer invalidate];
-        self.autoHideTimer = [NSTimer scheduledTimerWithTimeInterval:delay
-                                                                target:self
-                                                              selector:@selector(hide)
-                                                              userInfo:nil
-                                                               repeats:NO];
+        NSUInteger generation = self.visibilityGeneration;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            // Only auto-hide if nothing newer was shown meanwhile.
+            if (generation == self.visibilityGeneration) [self hide];
+        });
     });
 }
 
@@ -208,6 +227,7 @@
             if (generation != self.visibilityGeneration) return; // shown again meanwhile
             self.bannerView.hidden = YES;
             self.bannerView.transform = CGAffineTransformIdentity;
+            [self.bannerView removeFromSuperview];
         }];
     });
 }
