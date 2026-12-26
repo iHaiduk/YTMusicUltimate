@@ -134,7 +134,7 @@
             [self.bannerView.leadingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.leadingAnchor constant:12],
             [self.bannerView.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-12],
             [self.bannerView.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-118],
-            [view.heightAnchor constraintEqualToConstant:60],
+            [self.bannerView.heightAnchor constraintEqualToConstant:60],
         ]];
     }
     [window bringSubviewToFront:self.bannerView];

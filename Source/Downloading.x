@@ -17,6 +17,10 @@
 - (UIViewController *)_viewControllerForAncestor;
 @end
 
+@interface YTMNowPlayingViewController (YTMUDownloadedPill)
+- (void)ytmuRefreshDownloadedPill;
+@end
+
 // -[YTPlayerViewController playerResponse] is gone in YT Music 9.23; -contentPlayerResponse replaces it.
 // Calling the old selector raises "unrecognized selector" and aborts the app, so probe first.
 static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {

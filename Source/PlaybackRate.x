@@ -20,6 +20,10 @@ static BOOL playbackRateButton(void) {
 @property (readonly, nonatomic) NSArray <YTMPlaybackRateButtonHolder *> *playbackRateButtons;
 @end
 
+@interface YTMNowPlayingViewController (YTMUPills)
+- (void)ytmuRefreshPills;
+@end
+
 %hook YTMModularNowPlayingViewController
 - (BOOL)playbackRateButtonEnabled {
     return playbackRateButton() ? YES : %orig;

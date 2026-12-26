@@ -787,7 +787,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 #pragma mark - Banner / notifications
 
 - (void)updateBannerForJob:(NSDictionary *)job {
-    if (!job || ![self.jobs containsObject:job]) return;
+    if (!job || ![self.jobs containsObject:(id)job]) return;
     for (NSMutableDictionary *candidate in self.jobs) {
         if ([candidate[@"status"] isEqualToString:@"failed"]) continue;
         if (candidate != job) return;
