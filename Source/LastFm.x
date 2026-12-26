@@ -16,6 +16,11 @@ static NSTimeInterval lfListened;  // accumulated media time, seeks excluded
 static NSTimeInterval lfPrevMediaTime;
 static BOOL lfNowPlayingSent;
 static BOOL lfScrobbled;
+static BOOL lfNowPlayingInFlight;
+static BOOL lfScrobbleInFlight;
+static NSTimeInterval lfLastAttempt; // throttles retries after a failed send
+static NSString *lfSentArtist;       // what updateNowPlaying last carried
+static NSString *lfSentTitle;
 
 // -[YTPlayerViewController playerResponse] is gone in YT Music 9.23;
 // -contentPlayerResponse replaces it (same probe as Downloading.x).
@@ -56,9 +61,10 @@ static NSString *LFEscape(NSString *value) {
     return [value stringByAddingPercentEncodingWithAllowedCharacters:allowed];
 }
 
-// Signs and POSTs one Last.fm method. Returns YES if dispatched.
+// Signs and POSTs one Last.fm method; completion(YES) only on HTTP 200
+// without an error payload, so failed sends are retried on later ticks.
 // api_sig = md5(name+value for params sorted by name, format excluded, + secret)
-static BOOL LFSend(NSString *method, NSDictionary<NSString *, NSString *> *extra) {
+static BOOL LFSend(NSString *method, NSDictionary<NSString *, NSString *> *extra, void (^completion)(BOOL ok)) {
     NSString *apiKey, *secret, *sessionKey;
     if (!LFReady(&apiKey, &secret, &sessionKey)) return NO;
 
@@ -87,8 +93,14 @@ static BOOL LFSend(NSString *method, NSDictionary<NSString *, NSString *> *extra
     [[[NSURLSession sharedSession] dataTaskWithRequest:request
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
             NSInteger status = [(NSHTTPURLResponse *)response statusCode];
-            if (error || status != 200)
+            BOOL ok = !error && status == 200;
+            if (ok && data) { // Last.fm reports errors in JSON too
+                id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([json isKindOfClass:[NSDictionary class]] && json[@"error"]) ok = NO;
+            }
+            if (!ok)
                 NSLog(@"[YTMU LastFm] %@ failed: status %ld %@", method, (long)status, error ?: @"");
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(ok); });
         }] resume];
     return YES;
 }
@@ -100,15 +112,35 @@ static NSDictionary *LFTrackParams(void) {
 }
 
 static void LFMaybeSend(void) {
-    if (!lfArtist.length || !lfTitle.length) return;
-    if (!lfNowPlayingSent)
-        lfNowPlayingSent = LFSend(@"track.updateNowPlaying", LFTrackParams());
+    if (!lfArtist.length || !lfTitle.length || lfDuration <= 30) return;
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if (now - lfLastAttempt < 30) return; // retry throttle after failures
+    BOOL metadataChanged = ![lfArtist isEqualToString:lfSentArtist] || ![lfTitle isEqualToString:lfSentTitle];
+    if ((!lfNowPlayingSent || metadataChanged) && !lfNowPlayingInFlight) {
+        lfNowPlayingInFlight = YES;
+        lfLastAttempt = now;
+        NSString *artist = lfArtist, *title = lfTitle, *videoID = lfVideoID;
+        BOOL dispatched = LFSend(@"track.updateNowPlaying", LFTrackParams(), ^(BOOL ok) {
+            if (![videoID isEqualToString:lfVideoID]) return; // stale play
+            lfNowPlayingInFlight = NO;
+            if (ok) { lfNowPlayingSent = YES; lfSentArtist = artist; lfSentTitle = title; }
+        });
+        if (!dispatched) lfNowPlayingInFlight = NO;
+    }
     // Last.fm rule: scrobble after half the track or 4 minutes, tracks > 30s.
-    if (!lfScrobbled && lfDuration > 30 &&
+    if (!lfScrobbled && !lfScrobbleInFlight &&
         (lfListened >= lfDuration / 2 || lfListened >= 240)) {
         NSMutableDictionary *params = [LFTrackParams() mutableCopy];
         params[@"timestamp"] = [NSString stringWithFormat:@"%lld", (long long)lfStartTime];
-        lfScrobbled = LFSend(@"track.scrobble", params);
+        lfScrobbleInFlight = YES;
+        lfLastAttempt = now;
+        NSString *videoID = lfVideoID;
+        BOOL dispatched = LFSend(@"track.scrobble", params, ^(BOOL ok) {
+            if (![videoID isEqualToString:lfVideoID]) return; // stale play
+            lfScrobbleInFlight = NO;
+            if (ok) lfScrobbled = YES;
+        });
+        if (!dispatched) lfScrobbleInFlight = NO;
     }
 }
 
@@ -118,16 +150,23 @@ static void LFStartPlay(YTPlayerViewController *playerVC) {
     lfVideoID = [playerVC.currentVideoID copy];
     lfArtist = nil;
     lfTitle = nil;
-    lfStartTime = [NSDate date].timeIntervalSince1970 - playerVC.currentVideoMediaTime;
+    lfStartTime = [NSDate date].timeIntervalSince1970; // session start, not track start (resume-safe)
     lfDuration = playerVC.currentVideoTotalMediaTime;
     lfListened = 0;
     lfPrevMediaTime = playerVC.currentVideoMediaTime;
     lfNowPlayingSent = NO;
     lfScrobbled = NO;
+    lfNowPlayingInFlight = NO;
+    lfScrobbleInFlight = NO;
+    lfLastAttempt = 0;
+    lfSentArtist = nil;
+    lfSentTitle = nil;
 }
 
 static void LFFillMetadata(YTPlayerViewController *playerVC) {
-    if (lfArtist.length && lfTitle.length) return;
+    // Re-read every tick until scrobbled: at activation the response may
+    // still describe the previous track; a correction re-sends nowPlaying.
+    if (lfScrobbled) return;
     YTIVideoDetails *details = LFPlayerResponse(playerVC).playerData.videoDetails;
     NSString *title = LFTrimmed(details.title);
     NSString *artist = LFTrimmed(details.author);
@@ -146,6 +185,7 @@ static void LFFillMetadata(YTPlayerViewController *playerVC) {
 }
 
 static void LFOnTimeChange(YTPlayerViewController *playerVC) {
+    if (!YTMUEnabled() || !YTMUBool(@"lastfmEnabled")) { lfVideoID = nil; return; }
     NSString *videoID = playerVC.currentVideoID;
     if (!videoID.length) return;
     NSTimeInterval mediaTime = playerVC.currentVideoMediaTime;
@@ -159,7 +199,7 @@ static void LFOnTimeChange(YTPlayerViewController *playerVC) {
         if (delta > 0 && delta < 10) lfListened += delta; // ignore seeks
         lfPrevMediaTime = mediaTime;
     }
-    if (playerVC.currentVideoTotalMediaTime > lfDuration)
+    if (playerVC.currentVideoTotalMediaTime > 0)
         lfDuration = playerVC.currentVideoTotalMediaTime;
     LFFillMetadata(playerVC);
     LFMaybeSend();
@@ -169,11 +209,14 @@ static void LFOnTimeChange(YTPlayerViewController *playerVC) {
 
 - (void)playbackController:(id)arg1 didActivateVideo:(id)arg2 withPlaybackData:(id)arg3 {
     %orig;
-    // Re-activation of the same play (e.g. returning to the player) keeps
-    // state; a fresh play of the same track starts near zero after ending.
-    BOOL samePlay = [self.currentVideoID isEqualToString:lfVideoID] &&
-                    !(lfScrobbled && self.currentVideoMediaTime < 10);
-    if (!samePlay) LFStartPlay(self);
+    if (!YTMUEnabled() || !YTMUBool(@"lastfmEnabled")) { lfVideoID = nil; return; }
+    if (!self.currentVideoID.length) return;
+    // Same track re-activated after a scrobble, or restarted near zero
+    // after real listening, is a new play; returning to the player
+    // mid-play keeps state.
+    BOOL sameID = [self.currentVideoID isEqualToString:lfVideoID];
+    BOOL restarted = sameID && self.currentVideoMediaTime < 10 && lfListened > 10;
+    if (!sameID || lfScrobbled || restarted) LFStartPlay(self);
     LFFillMetadata(self);
     LFMaybeSend();
 }
