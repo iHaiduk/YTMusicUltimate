@@ -4,8 +4,9 @@
 #import "Headers/YTMToastController.h"
 #import "Headers/YTPlayerViewController.h"
 
-#define ytmuBool(key) [[[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"][key] boolValue]
-#define ytmuInt(key) [[[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"][key] integerValue]
+#import "Utils/YTMUPrefs.h"
+#define ytmuBool(key) YTMUBool(key)
+#define ytmuInt(key) YTMUInt(key)
 
 %hook YTPlayerViewController
 %property (nonatomic, strong) NSMutableDictionary *sponsorBlockValues;
@@ -96,15 +97,6 @@
 %end
 
 %ctor {
-    NSMutableDictionary *mutableDict = [NSMutableDictionary dictionaryWithDictionary:[[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"]];
-
-    if (mutableDict[@"sbSkipMode"] == nil) {
-        [mutableDict setObject:@(0) forKey:@"sbSkipMode"];
-    }
-
-    if (mutableDict[@"sbDuration"] == nil) {
-        [mutableDict setObject:@(10) forKey:@"sbDuration"];
-    }
-
-    [[NSUserDefaults standardUserDefaults] setObject:mutableDict forKey:@"YTMUltimate"];
+    if (!YTMUAllPrefs()[@"sbSkipMode"]) YTMUSetObject(@(0), @"sbSkipMode");
+    if (!YTMUAllPrefs()[@"sbDuration"]) YTMUSetObject(@(10), @"sbDuration");
 }

@@ -13,10 +13,7 @@
 #import "Headers/YTAlertView.h"
 #import "Headers/ELMNodeController.h"
 
-static BOOL YTMU(NSString *key) {
-    NSDictionary *YTMUltimateDict = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"];
-    return [YTMUltimateDict[key] boolValue];
-}
+#import "Utils/YTMUPrefs.h"
 
 @interface UIView ()
 - (UIViewController *)_viewControllerForAncestor;
@@ -48,8 +45,8 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
         return %orig;
     }
 
-    ELMNodeController *node = [self valueForKey:@"_controller"];
-    UIGestureRecognizer *tapRecognizer = [self valueForKey:@"_tapRecognizer"];
+    ELMNodeController *node = YTMUSafeValue(self, @"_controller");
+    UIGestureRecognizer *tapRecognizer = YTMUSafeValue(self, @"_tapRecognizer");
 
     if (![node.key isEqualToString:@"music_download_badge_1"]) {
         return %orig;

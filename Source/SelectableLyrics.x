@@ -1,9 +1,6 @@
 #import <UIKit/UIKit.h>
 
-static BOOL YTMU(NSString *key) {
-    NSDictionary *YTMUltimateDict = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"];
-    return [YTMUltimateDict[key] boolValue];
-}
+#import "Utils/YTMUPrefs.h"
 
 static BOOL selectableLyrics(void) {
     return YTMU(@"YTMUltimateIsEnabled") && YTMU(@"selectableLyrics");
@@ -23,7 +20,7 @@ static BOOL selectableLyrics(void) {
 - (id)initWithFrame:(CGRect)frame {
     self = %orig;
     if (self && selectableLyrics()) {
-        UIView *container = [self valueForKey:@"_descriptionContainer"];
+        UIView *container = YTMUSafeValue(self, @"_descriptionContainer");
         self.lyrics = [[UITextView alloc] init];
         self.lyrics.backgroundColor = [UIColor clearColor];
         self.lyrics.editable = NO;
@@ -38,7 +35,7 @@ static BOOL selectableLyrics(void) {
     %orig;
 
     if (selectableLyrics()) {
-        YTFormattedStringLabel *lyrics = [self valueForKey:@"_descriptionLabel"];
+        YTFormattedStringLabel *lyrics = YTMUSafeValue(self, @"_descriptionLabel");
         lyrics.userInteractionEnabled = YES;
         lyrics.hidden = YES;
         self.lyrics.font = lyrics.font;
@@ -51,7 +48,7 @@ static BOOL selectableLyrics(void) {
     %orig;
 
     if (selectableLyrics()) {
-        YTFormattedStringLabel *lyrics = [self valueForKey:@"_descriptionLabel"];
+        YTFormattedStringLabel *lyrics = YTMUSafeValue(self, @"_descriptionLabel");
         self.lyrics.frame = lyrics.frame;
     }
 }

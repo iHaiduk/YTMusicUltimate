@@ -1,9 +1,6 @@
 #import <Foundation/Foundation.h>
 
-static BOOL YTMU(NSString *key) {
-    NSDictionary *YTMUltimateDict = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"];
-    return [YTMUltimateDict[key] boolValue];
-}
+#import "Utils/YTMUPrefs.h"
 
 static BOOL removeAds(void) {
     return YTMU(@"YTMUltimateIsEnabled") && YTMU(@"noAds");

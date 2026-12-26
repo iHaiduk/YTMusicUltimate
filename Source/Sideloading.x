@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import "Utils/YTMUPrefs.h"
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <rootless.h>
@@ -179,8 +180,8 @@ static NSString *accessGroupID() {
 %hook SSOConfiguration
 - (id)initWithClientID:(id)clientID supportedAccountServices:(id)supportedAccountServices {
     self = %orig;
-    [self setValue:YT_NAME forKey:@"_shortAppName"];
-    [self setValue:YT_BUNDLE_ID forKey:@"_applicationIdentifier"];
+    YTMUSafeSetValue(self, YT_NAME, @"_shortAppName");
+    YTMUSafeSetValue(self, YT_BUNDLE_ID, @"_applicationIdentifier");
     return self;
 }
 - (void)setShortAppName:(id)appName { %orig(YT_NAME); }

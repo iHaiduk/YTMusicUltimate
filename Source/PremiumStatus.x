@@ -1,9 +1,6 @@
 #import <Foundation/Foundation.h>
 
-static BOOL YTMU(NSString *key) {
-    NSDictionary *YTMUltimateDict = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"];
-    return [YTMUltimateDict[key] boolValue];
-}
+#import "Utils/YTMUPrefs.h"
 
 @interface YTIPivotBarItemRenderer : NSObject
 @property(copy, nonatomic) NSString *pivotIdentifier;
@@ -326,7 +323,7 @@ static BOOL YTMU(NSString *key) {
 - (id)init {
     self = %orig;
     if (self && YTMU(@"YTMUltimateIsEnabled")) {
-        [self setValue:[NSNumber numberWithBool:YES] forKey:@"_isMobileAudioTierMode"];
+        YTMUSafeSetValue(self, [NSNumber numberWithBool:YES], @"_isMobileAudioTierMode");
     }
     return self;
 }

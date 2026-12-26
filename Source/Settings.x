@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import "Utils/YTMUPrefs.h"
 #include "Prefs/YTMUltimateSettingsController.h"
 #include "Headers/Localization.h"
 
@@ -98,7 +99,7 @@
     }
 
     YTMLightweightMessageCell *msgCell = (YTMLightweightMessageCell *)self.delegate;
-    YTIMessageRenderer *renderer = [msgCell valueForKey:@"_renderer"];
+    YTIMessageRenderer *renderer = YTMUSafeValue(msgCell, @"_renderer");
 
     if (renderer.icon.iconType != 187) {
         return %orig;

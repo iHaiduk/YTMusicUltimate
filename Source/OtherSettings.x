@@ -8,10 +8,7 @@
 - (void)confirmAlertDidPressConfirm;
 @end
 
-static BOOL YTMU(NSString *key) {
-    NSDictionary *YTMUltimateDict = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"];
-    return [YTMUltimateDict[key] boolValue];
-}
+#import "Utils/YTMUPrefs.h"
 
 // Headers stuff
 %hook YTLightweightCollectionController
@@ -81,8 +78,10 @@ BOOL isTabSelected = NO;
     %orig;
     if (!isTabSelected) {
         NSArray *pivotIdentifiers = @[@"FEmusic_home", @"FEmusic_immersive", @"FEmusic_explore", @"FEmusic_library_landing", @"BHdownloadsVC"];
-        NSDictionary *YTMUltimateDict = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"];
-        [self selectItemWithPivotIdentifier:pivotIdentifiers[[YTMUltimateDict[@"startupPage"] integerValue]]];
+        NSInteger startupPage = YTMUInt(@"startupPage");
+        if (startupPage >= 0 && startupPage < (NSInteger)pivotIdentifiers.count) {
+            [self selectItemWithPivotIdentifier:pivotIdentifiers[startupPage]];
+        }
         isTabSelected = YES;
     }
 }
@@ -108,7 +107,7 @@ BOOL isTabSelected = NO;
         [self resetMiniplayerRestrictions];
     }
     // Disable auto-pause when player minimized to miniplayer
-    [self setValue:@(NO) forKey:@"_pauseOnMinimize"];
+    YTMUSafeSetValue(self, @(NO), @"_pauseOnMinimize");
 }
 %end
 

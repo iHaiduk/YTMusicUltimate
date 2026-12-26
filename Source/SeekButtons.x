@@ -4,22 +4,12 @@
 #import "Headers/Localization.h"
 
 static NSInteger seekTime() {
-    NSDictionary *YTMUltimateDict = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"];
-
-    if (YTMUltimateDict && YTMUltimateDict[@"seekTime"]) {
-        NSInteger index = [YTMUltimateDict[@"seekTime"] integerValue];
-        NSArray *seekTimes = @[@0, @10, @20, @30, @60];
-
-        return [seekTimes[index] integerValue];
-    }
-
-    return 0;
+    NSArray *seekTimes = @[@0, @10, @20, @30, @60];
+    NSInteger index = YTMUInt(@"seekTime");
+    return (index >= 0 && index < (NSInteger)seekTimes.count) ? [seekTimes[index] integerValue] : 0;
 }
 
-static BOOL YTMU(NSString *key) {
-    NSDictionary *YTMUltimateDict = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"];
-    return [YTMUltimateDict[key] boolValue];
-}
+#import "Utils/YTMUPrefs.h"
 
 %hook YTMNowPlayingViewController
 - (void)viewDidLoad {
@@ -29,7 +19,7 @@ static BOOL YTMU(NSString *key) {
         return;
     }
 
-    YTMNowPlayingView *nowPlayingView = [self valueForKey:@"_nowPlayingView"];
+    YTMNowPlayingView *nowPlayingView = YTMUSafeValue(self, @"_nowPlayingView");
 
     if (nowPlayingView) {
         YTMPlayerControlsView *controlsView = nowPlayingView.playerControlsView;

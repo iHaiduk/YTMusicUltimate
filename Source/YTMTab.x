@@ -4,10 +4,7 @@
 #import "Headers/YTAssetLoader.h"
 #import "Prefs/YTMDownloads.h"
 
-static BOOL YTMU(NSString *key) {
-    NSDictionary *YTMUltimateDict = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"];
-    return [YTMUltimateDict[key] boolValue];
-}
+#import "Utils/YTMUPrefs.h"
 
 %hook YTMPivotBarItemStyle
 - (UIImage *)pivotBarItemIconImageWithIconType:(int)type color:(UIColor *)color useNewIcons:(BOOL)isNew selected:(BOOL)isSelected {
@@ -72,11 +69,11 @@ static BOOL YTMU(NSString *key) {
         YTICommand *navEndpoint = nil;
 
         if (class_getInstanceVariable([self class], "_navEndpoint") != NULL) {
-            navEndpoint = [self valueForKey:@"_navEndpoint"];
+            navEndpoint = YTMUSafeValue(self, @"_navEndpoint");
         }
 
         if (class_getInstanceVariable([self class], "_navigationEndpoint") != NULL) {
-            navEndpoint = [self valueForKey:@"_navigationEndpoint"];
+            navEndpoint = YTMUSafeValue(self, @"_navigationEndpoint");
         }
 
         if (navEndpoint) {

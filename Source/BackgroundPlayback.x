@@ -1,9 +1,6 @@
 #import <Foundation/Foundation.h>
 
-static BOOL YTMU(NSString *key) {
-    NSDictionary *YTMUltimateDict = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"];
-    return [YTMUltimateDict[key] boolValue];
-}
+#import "Utils/YTMUPrefs.h"
 
 @interface YTMBackgroundUpsellNotificationController : NSObject
 - (void)removePendingBackgroundNotifications;
@@ -63,12 +60,7 @@ static BOOL YTMU(NSString *key) {
 %end
 
 %ctor {
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"]];
-    NSArray *keys = @[@"YTMUltimateIsEnabled", @"backgroundPlayback", @"noAds", @"downloadAudio", @"downloadCoverImage"];
-    for (NSString *key in keys) {
-        if (!YTMUltimateDict[key]) {
-            [YTMUltimateDict setObject:@(1) forKey:key];
-            [[NSUserDefaults standardUserDefaults] setObject:YTMUltimateDict forKey:@"YTMUltimate"];
-        }
+    for (NSString *key in @[@"YTMUltimateIsEnabled", @"backgroundPlayback", @"noAds", @"downloadAudio", @"downloadCoverImage"]) {
+        if (!YTMUAllPrefs()[key]) YTMUSetObject(@(1), key);
     }
 }
