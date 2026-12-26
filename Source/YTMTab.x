@@ -80,8 +80,17 @@
             if ([navEndpoint.browseEndpoint.browseId isEqualToString:@"FEytmu_downloads"]) {
                 YTMDownloads *ytmuDownloadsVC = [[YTMDownloads alloc] init];
                 [self addChildViewController:ytmuDownloadsVC];
-                [ytmuDownloadsVC.view setFrame:CGRectMake(0.0f, 0.0f, self.view.frame.size.width, self.view.frame.size.height)];
+                // Constrain to the safe area: this browse view extends
+                // under the app's top bar, and a full-frame child put
+                // the downloads header (search/settings) beneath it.
+                ytmuDownloadsVC.view.translatesAutoresizingMaskIntoConstraints = NO;
                 [self.view addSubview:ytmuDownloadsVC.view];
+                [NSLayoutConstraint activateConstraints:@[
+                    [ytmuDownloadsVC.view.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+                    [ytmuDownloadsVC.view.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+                    [ytmuDownloadsVC.view.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+                    [ytmuDownloadsVC.view.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor]
+                ]];
                 [self.view endEditing:YES];
                 [ytmuDownloadsVC didMoveToParentViewController:self];
             }

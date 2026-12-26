@@ -29,6 +29,8 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 @property (nonatomic, copy) NSString *undoFileName;
 @property (nonatomic, strong) UILabel *sizeLabel;
 @property (nonatomic, strong) NSDictionary *cachedSavedState;
+@property (nonatomic, strong) NSLayoutConstraint *tableTopConstraint;
+@property (nonatomic, weak) UIView *hostNavigationBar;
 @end
 
 @implementation YTMDownloads
@@ -201,12 +203,20 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.backgroundColor = [UIColor colorWithRed:3/255.0 green:3/255.0 blue:3/255.0 alpha:1.0];
+    self.view.backgroundColor = self.tableView.backgroundColor;
     [self.view addSubview:self.tableView];
+    // Pin to the safe area, not the full view: the host browse
+    // controller's view extends under the app's top bar, so a
+    // full-height table put the search/settings header underneath it.
+    // The top bar is a custom view that may sit below the safe area;
+    // viewDidLayoutSubviews measures it and adds the extra offset.
+    self.tableTopConstraint =
+        [self.tableView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor];
     [NSLayoutConstraint activateConstraints:@[
-        [self.tableView.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [self.tableView.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
-        [self.tableView.widthAnchor constraintEqualToAnchor:self.view.widthAnchor],
-        [self.tableView.heightAnchor constraintEqualToAnchor:self.view.heightAnchor]
+        self.tableTopConstraint,
+        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor]
     ]];
     // A delete interrupted by app kill leaves .trash behind; purge it
     // so it neither eats space nor blocks a future delete of the name.
@@ -227,6 +237,56 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     [self refreshAudioFiles];
     [self buildHeader];
     [self.tableView reloadData];
+}
+
+- (UIView *)findHostNavigationBarInView:(UIView *)view depth:(NSInteger)depth {
+    if (!view || depth > 8) return nil;
+    Class navClass = NSClassFromString(@"YTMNavigationBarView");
+    if (navClass && [view isKindOfClass:navClass] && !view.hidden &&
+        view.bounds.size.height > 0) {
+        return view;
+    }
+    for (UIView *subview in view.subviews) {
+        UIView *found = [self findHostNavigationBarInView:subview depth:depth + 1];
+        if (found) return found;
+    }
+    return nil;
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    // The app's top bar is a custom YTMNavigationBarView; it is not
+    // guaranteed to be inside the safe area. Measure where it actually
+    // ends and start the table below it so the search/settings header
+    // is never covered, whatever the host layout does.
+    if (!self.hostNavigationBar.window) {
+        self.hostNavigationBar =
+            [self findHostNavigationBarInView:self.view.window depth:0];
+    }
+    CGFloat extraTop = 0;
+    // Only the tab-embedded root sits under the host top bar; pushed
+    // folders and modal presentations have their own navigation bar.
+    BOOL embeddedInTab = !self.presentingViewController &&
+        self.navigationController.viewControllers.count <= 1;
+    if (self.hostNavigationBar && embeddedInTab) {
+        CGRect navFrame = [self.view convertRect:self.hostNavigationBar.bounds
+                                        fromView:self.hostNavigationBar];
+        extraTop = MAX(0, CGRectGetMaxY(navFrame) - self.view.safeAreaInsets.top);
+    }
+    if (fabs(self.tableTopConstraint.constant - extraTop) > 0.5) {
+        self.tableTopConstraint.constant = extraTop;
+    }
+    // Header is built once with the width at build time; keep it matched
+    // to the table on rotation / split-screen so search and buttons
+    // never clip off the side.
+    UIView *header = self.tableView.tableHeaderView;
+    CGFloat width = self.tableView.bounds.size.width;
+    if (header && width > 0 && fabs(header.frame.size.width - width) > 0.5) {
+        CGRect frame = header.frame;
+        frame.size.width = width;
+        header.frame = frame;
+        self.tableView.tableHeaderView = header;
+    }
 }
 
 - (void)dealloc {
