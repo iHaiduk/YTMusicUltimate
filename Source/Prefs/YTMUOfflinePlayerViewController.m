@@ -2,6 +2,7 @@
 #import "../Headers/Localization.h"
 #import <AVFoundation/AVFoundation.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <AVKit/AVKit.h>
 
 typedef NS_ENUM(NSInteger, YTMURepeatMode) {
     YTMURepeatOff = 0,
@@ -17,7 +18,18 @@ static NSString * const YTMUMainPlaybackStartedNotification = @"YTMUMainPlayback
 
 static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
 
+@interface YTMUUpNextViewController : UITableViewController
+@property (nonatomic, weak) YTMUOfflinePlayerViewController *player;
+@end
+
 @interface YTMUOfflinePlayerViewController () <UIGestureRecognizerDelegate>
+- (NSArray<NSNumber *> *)upNextOrder;
+- (NSInteger)upNextPosition;
+- (NSString *)fileAtQueueIndex:(NSInteger)index;
+- (NSDictionary *)infoForFile:(NSString *)fileName;
+- (void)jumpToOrderPosition:(NSInteger)position;
+- (void)removeOrderPosition:(NSInteger)position;
+- (void)moveOrderPositionToNext:(NSInteger)position;
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic) NSInteger index;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *order; // play order of queue indices
@@ -47,11 +59,64 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
 @property (nonatomic) BOOL stopped;
 @property (nonatomic) NSTimeInterval lastOfflineStart;
 @property (nonatomic, strong) id mainPlaybackObserver;
+@property (nonatomic) double rate;
+@property (nonatomic, strong) UIButton *speedButton;
+@property (nonatomic, strong) UIButton *sleepButton;
+@property (nonatomic, strong) NSTimer *sleepTimer;
+@property (nonatomic) NSDate *sleepEndDate;
+@property (nonatomic) BOOL wasPlayingBeforeInterruption;
+@property (nonatomic) NSInteger brokenStreak;
+@property (nonatomic, strong) id itemStatusObserver;
+@property (nonatomic) NSTimeInterval lastStateSave;
 @end
 
 @implementation YTMUOfflinePlayerViewController
 
 + (instancetype)activePlayer { return YTMUActiveOfflinePlayer; }
+
++ (NSURL *)stateURL {
+    NSURL *documentsURL = [[[NSFileManager defaultManager]
+        URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
+    return [[documentsURL URLByAppendingPathComponent:@"YTMusicUltimate"]
+            URLByAppendingPathComponent:@".offline-state.plist"];
+}
+
++ (NSDictionary *)savedState {
+    NSDictionary *state = [NSDictionary dictionaryWithContentsOfURL:[self stateURL]];
+    if (![state[@"queueFiles"] isKindOfClass:[NSArray class]] ||
+        [state[@"queueFiles"] count] == 0) return nil;
+    // Only offer resume when at least the current file still exists.
+    NSURL *folder = [[self stateURL] URLByDeletingLastPathComponent];
+    NSInteger index = MIN(MAX([state[@"index"] integerValue], 0),
+                          (NSInteger)[state[@"queueFiles"] count] - 1);
+    NSString *current = state[@"queueFiles"][index];
+    if (![[NSFileManager defaultManager]
+            fileExistsAtPath:[folder URLByAppendingPathComponent:current].path]) return nil;
+    return state;
+}
+
++ (void)clearSavedState {
+    [[NSFileManager defaultManager] removeItemAtURL:[self stateURL] error:nil];
+}
+
+- (void)saveState {
+    if (self.queueFiles.count == 0 || self.stopped) return;
+    NSTimeInterval position = CMTimeGetSeconds(self.player.currentTime);
+    NSDictionary *state = @{
+        @"queueFiles": self.queueFiles,
+        @"index": @(self.index),
+        @"order": self.order ?: @[],
+        @"orderPosition": @(self.orderPosition),
+        @"position": @(isfinite(position) ? position : 0),
+        @"shuffle": @(self.shuffle),
+        @"repeatMode": @(self.repeatMode),
+        @"rate": @(self.rate > 0 ? self.rate : 1.0),
+        @"title": self.titleLabel.text ?: @"",
+        @"artist": self.artistLabel.text ?: @"",
+    };
+    [state writeToURL:[[self class] stateURL] atomically:YES];
+    self.lastStateSave = [NSDate timeIntervalSinceReferenceDate];
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -67,7 +132,11 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
                 usingBlock:^(NSNotification *note) { [weakSelf mainPlaybackStarted]; }];
     self.view.backgroundColor = [UIColor colorWithWhite:0.04 alpha:1.0];
     self.index = MIN(MAX(self.startIndex, 0), MAX((NSInteger)self.queueFiles.count - 1, 0));
+    self.shuffle = self.restoreShuffle;
+    self.repeatMode = MIN(MAX(self.restoreRepeatMode, 0), 2);
+    self.rate = self.restoreRate > 0 ? MIN(MAX(self.restoreRate, 0.25), 3.0) : 1.0;
     [self rebuildOrderKeepingCurrent];
+    [self setupInterruptionObservers];
     [self buildUI];
     [self setupRemoteCommands];
     [self playCurrent];
@@ -163,6 +232,27 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
     }
     [self updateModeButtons];
 
+    self.speedButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.speedButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    [self.speedButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [self.speedButton addTarget:self action:@selector(speedTapped)
+               forControlEvents:UIControlEventTouchUpInside];
+    self.speedButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.speedButton];
+    [self updateSpeedButton];
+
+    self.sleepButton = [self iconButton:@"moon.zzz" size:20 action:@selector(sleepTapped)];
+    [self.view addSubview:self.sleepButton];
+
+    AVRoutePickerView *routePicker = [[AVRoutePickerView alloc] init];
+    routePicker.tintColor = [UIColor whiteColor];
+    routePicker.activeTintColor = [UIColor systemRedColor];
+    routePicker.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:routePicker];
+
+    UIButton *upNext = [self iconButton:@"list.bullet" size:20 action:@selector(upNextTapped)];
+    [self.view addSubview:upNext];
+
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [close.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
@@ -212,7 +302,23 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
         [self.repeatButton.leadingAnchor constraintEqualToAnchor:next.trailingAnchor constant:20],
         [self.repeatButton.widthAnchor constraintEqualToConstant:40],
         [self.repeatButton.heightAnchor constraintEqualToConstant:40],
-        [self.playButton.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-16],
+        [self.speedButton.topAnchor constraintEqualToAnchor:self.playButton.bottomAnchor constant:14],
+        [self.speedButton.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:28],
+        [self.speedButton.widthAnchor constraintEqualToConstant:56],
+        [self.speedButton.heightAnchor constraintEqualToConstant:40],
+        [self.sleepButton.centerYAnchor constraintEqualToAnchor:self.speedButton.centerYAnchor],
+        [self.sleepButton.leadingAnchor constraintEqualToAnchor:self.speedButton.trailingAnchor constant:16],
+        [self.sleepButton.widthAnchor constraintEqualToConstant:44],
+        [self.sleepButton.heightAnchor constraintEqualToConstant:40],
+        [routePicker.centerYAnchor constraintEqualToAnchor:self.speedButton.centerYAnchor],
+        [routePicker.trailingAnchor constraintEqualToAnchor:upNext.leadingAnchor constant:-16],
+        [routePicker.widthAnchor constraintEqualToConstant:44],
+        [routePicker.heightAnchor constraintEqualToConstant:40],
+        [upNext.centerYAnchor constraintEqualToAnchor:self.speedButton.centerYAnchor],
+        [upNext.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-28],
+        [upNext.widthAnchor constraintEqualToConstant:44],
+        [upNext.heightAnchor constraintEqualToConstant:40],
+        [self.speedButton.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-16],
     ]];
 }
 
@@ -255,7 +361,21 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
     UIImage *artwork = info[@"artwork"];
 
     if (!self.player) self.player = [[AVPlayer alloc] init];
+    if (self.itemStatusObserver) {
+        [self.player.currentItem removeObserver:self forKeyPath:@"status"
+                                        context:(__bridge void *)self.itemStatusObserver];
+        self.itemStatusObserver = nil;
+    }
     [self.player replaceCurrentItemWithPlayerItem:item];
+    self.itemStatusObserver = item;
+    [item addObserver:self forKeyPath:@"status" options:0
+              context:(__bridge void *)item];
+    if (self.restorePosition > 1) {
+        NSTimeInterval target = self.restorePosition;
+        self.restorePosition = 0;
+        [self.player seekToTime:CMTimeMakeWithSeconds(target, NSEC_PER_SEC)
+                toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    }
     if (self.endObserver) [[NSNotificationCenter defaultCenter] removeObserver:self.endObserver];
     __weak typeof(self) weakSelf = self;
     self.endObserver = [[NSNotificationCenter defaultCenter]
@@ -286,10 +406,39 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setCategory:AVAudioSessionCategoryPlayback error:nil];
     [session setActive:YES error:nil];
-    [self.player play];
+    [self.player playImmediatelyAtRate:(float)(self.rate > 0 ? self.rate : 1.0)];
     [self updatePlayButton];
     [self updateNowPlaying];
     [self updateMiniPlayer];
+    [self saveState];
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary *)change context:(void *)context {
+    if (![keyPath isEqualToString:@"status"]) return;
+    AVPlayerItem *item = object;
+    if (item != self.player.currentItem) return;
+    if (item.status == AVPlayerItemStatusReadyToPlay) {
+        self.brokenStreak = 0;
+        return;
+    }
+    if (item.status != AVPlayerItemStatusFailed || self.stopped) return;
+    // Broken/incomplete file: say so and skip, never sit in silence.
+    // The streak guard stops an all-broken queue looping forever.
+    self.brokenStreak++;
+    self.queueLabel.text = LOC(@"BROKEN_FILE");
+    if (self.brokenStreak >= (NSInteger)self.queueFiles.count) {
+        [self.player pause];
+        [self updatePlayButton];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!weakSelf.stopped && weakSelf.player.currentItem == item) {
+            [weakSelf advanceBy:1 wrap:weakSelf.repeatMode == YTMURepeatAll];
+        }
+    });
 }
 
 - (void)mainPlaybackStarted {
@@ -317,6 +466,19 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
 }
 
 - (void)teardownRemoteAndObservers {
+    if (self.itemStatusObserver) {
+        @try {
+            [(AVPlayerItem *)self.itemStatusObserver removeObserver:self forKeyPath:@"status"
+                context:(__bridge void *)self.itemStatusObserver];
+        } @catch (NSException *e) {}
+        self.itemStatusObserver = nil;
+    }
+    [self.sleepTimer invalidate];
+    self.sleepTimer = nil;
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+        name:AVAudioSessionInterruptionNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+        name:AVAudioSessionRouteChangeNotification object:nil];
     MPRemoteCommandCenter *center = [MPRemoteCommandCenter sharedCommandCenter];
     NSArray<MPRemoteCommand *> *commands = @[center.playCommand, center.pauseCommand,
         center.togglePlayPauseCommand, center.nextTrackCommand,
@@ -397,6 +559,7 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
 }
 
 - (void)minimize {
+    [self saveState];
     self.minimized = YES;
     // Dismiss the whole modal chain (player, downloads, settings) so
     // the mini player lands on the app itself, like the original
@@ -567,6 +730,7 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
 - (void)playPauseTapped {
     if (self.player.rate > 0) {
         [self.player pause];
+        [self saveState];
         [self updatePlayButton];
         [self updateNowPlaying];
         [self updateMiniPlayer];
@@ -588,6 +752,7 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
 
 - (void)shuffleTapped {
     self.shuffle = !self.shuffle;
+    [self saveState];
     [self rebuildOrderKeepingCurrent];
     [self updateModeButtons];
     self.queueLabel.text = [NSString stringWithFormat:@"%ld / %lu",
@@ -597,6 +762,7 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
 
 - (void)repeatTapped {
     self.repeatMode = (self.repeatMode + 1) % 3;
+    [self saveState];
     [self updateModeButtons];
 }
 
@@ -635,6 +801,11 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
     if (!self.scrubbing && duration > 0) {
         self.slider.value = (float)MIN(MAX(elapsed / duration, 0), 1);
     }
+    if (self.player.rate > 0 &&
+        [NSDate timeIntervalSinceReferenceDate] - self.lastStateSave > 5) {
+        [self saveState];
+    }
+    if (self.sleepEndDate) [self updateSleepButton];
     self.elapsedLabel.text = [self timeText:elapsed];
     self.remainingLabel.text = duration > 0
         ? [NSString stringWithFormat:@"-%@", [self timeText:duration - elapsed]] : @"";
@@ -652,6 +823,213 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
             toleranceBefore:kCMTimeZero
              toleranceAfter:kCMTimeZero];
     [self updateNowPlaying];
+}
+
+#pragma mark - Speed / sleep / interruptions / up next
+
+- (void)updateSpeedButton {
+    double rate = self.rate > 0 ? self.rate : 1.0;
+    [self.speedButton setTitle:[NSString stringWithFormat:@"%gx", rate]
+                      forState:UIControlStateNormal];
+}
+
+- (void)speedTapped {
+    NSArray<NSNumber *> *speeds = @[@0.5, @0.75, @1.0, @1.25, @1.5, @2.0];
+    NSUInteger idx = [speeds indexOfObject:@(self.rate > 0 ? self.rate : 1.0)];
+    self.rate = speeds[idx == NSNotFound ? 2 : (idx + 1) % speeds.count].doubleValue;
+    if (self.player.rate > 0) self.player.rate = (float)self.rate;
+    [self updateSpeedButton];
+    [self updateNowPlaying];
+    [self saveState];
+}
+
+- (void)updateSleepButton {
+    NSTimeInterval remaining = [self.sleepEndDate timeIntervalSinceNow];
+    self.sleepButton.tintColor = remaining > 0
+        ? [UIColor systemRedColor]
+        : [[UIColor whiteColor] colorWithAlphaComponent:0.85];
+    if (remaining > 0) {
+        self.queueLabel.text = [NSString stringWithFormat:@"%@ · %ld:%02ld",
+            LOC(@"SLEEP_TIMER"), (long)(remaining / 60), (long)((NSInteger)remaining % 60)];
+    }
+}
+
+- (void)sleepTapped {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:LOC(@"SLEEP_TIMER") message:nil
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSNumber *minutes in @[@0, @15, @30, @45, @60]) {
+        NSString *title = minutes.integerValue == 0
+            ? LOC(@"SLEEP_OFF")
+            : [NSString stringWithFormat:LOC(@"MINUTES_SHORT"), (long)minutes.integerValue];
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [weakSelf setSleepMinutes:minutes.integerValue];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.sleepButton;
+    sheet.popoverPresentationController.sourceRect = self.sleepButton.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)setSleepMinutes:(NSInteger)minutes {
+    [self.sleepTimer invalidate];
+    self.sleepTimer = nil;
+    self.sleepEndDate = nil;
+    if (minutes > 0) {
+        self.sleepEndDate = [NSDate dateWithTimeIntervalSinceNow:minutes * 60];
+        __weak typeof(self) weakSelf = self;
+        self.sleepTimer = [NSTimer timerWithTimeInterval:minutes * 60 repeats:NO
+            block:^(NSTimer *timer) {
+                [weakSelf.player pause];
+                weakSelf.sleepEndDate = nil;
+                [weakSelf updatePlayButton];
+                [weakSelf updateNowPlaying];
+                [weakSelf updateMiniPlayer];
+                [weakSelf updateSleepButton];
+                [weakSelf saveState];
+            }];
+        [[NSRunLoop mainRunLoop] addTimer:self.sleepTimer forMode:NSRunLoopCommonModes];
+    }
+    [self updateSleepButton];
+    if (!self.sleepEndDate) {
+        self.queueLabel.text = [NSString stringWithFormat:@"%ld / %lu",
+            (long)(self.orderPosition + 1), (unsigned long)self.queueFiles.count];
+    }
+}
+
+- (void)setupInterruptionObservers {
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(audioInterruption:)
+        name:AVAudioSessionInterruptionNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(audioRouteChanged:)
+        name:AVAudioSessionRouteChangeNotification object:nil];
+}
+
+- (void)audioInterruption:(NSNotification *)note {
+    AVAudioSessionInterruptionType type =
+        [note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+    if (type == AVAudioSessionInterruptionTypeBegan) {
+        self.wasPlayingBeforeInterruption = self.player.rate > 0;
+        if (self.wasPlayingBeforeInterruption) {
+            [self.player pause];
+            [self updatePlayButton];
+            [self updateMiniPlayer];
+            [self saveState];
+        }
+    } else if (type == AVAudioSessionInterruptionTypeEnded) {
+        AVAudioSessionInterruptionOptions options =
+            [note.userInfo[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
+        if (self.wasPlayingBeforeInterruption &&
+            (options & AVAudioSessionInterruptionOptionShouldResume)) {
+            [self startPlayback];
+        }
+        self.wasPlayingBeforeInterruption = NO;
+    }
+}
+
+- (void)audioRouteChanged:(NSNotification *)note {
+    AVAudioSessionRouteChangeReason reason =
+        [note.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+    // Headphones unplugged: pause like the original app instead of
+    // blasting through the speaker.
+    if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable &&
+        self.player.rate > 0) {
+        [self.player pause];
+        [self updatePlayButton];
+        [self updateNowPlaying];
+        [self updateMiniPlayer];
+        [self saveState];
+    }
+}
+
+- (void)upNextTapped {
+    YTMUUpNextViewController *upNext = [[YTMUUpNextViewController alloc]
+        initWithStyle:UITableViewStylePlain];
+    upNext.player = self;
+    upNext.title = LOC(@"UP_NEXT");
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:upNext];
+    upNext.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+            target:upNext action:@selector(close)];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+// Queue access for the Up Next list (order = play order).
+- (NSArray<NSNumber *> *)upNextOrder { return [self.order copy]; }
+- (NSInteger)upNextPosition { return self.orderPosition; }
+- (NSString *)fileAtQueueIndex:(NSInteger)index {
+    return index >= 0 && index < (NSInteger)self.queueFiles.count
+        ? self.queueFiles[index] : nil;
+}
+- (NSDictionary *)infoForFile:(NSString *)fileName {
+    return self.infoProvider ? self.infoProvider(fileName) : nil;
+}
+- (void)jumpToOrderPosition:(NSInteger)position {
+    if (position < 0 || position >= (NSInteger)self.order.count) return;
+    self.orderPosition = position;
+    self.index = self.order[position].integerValue;
+    self.restorePosition = 0;
+    [self playCurrent];
+}
+- (void)removeOrderPosition:(NSInteger)position {
+    if (position < 0 || position >= (NSInteger)self.order.count) return;
+    if (position == self.orderPosition) return; // current track stays
+    [self.order removeObjectAtIndex:position];
+    if (position < self.orderPosition) self.orderPosition--;
+    self.queueLabel.text = [NSString stringWithFormat:@"%ld / %lu",
+        (long)(self.orderPosition + 1), (unsigned long)self.order.count];
+    [self saveState];
+}
+- (void)moveOrderPositionToNext:(NSInteger)position {
+    if (position < 0 || position >= (NSInteger)self.order.count ||
+        position == self.orderPosition) return;
+    NSNumber *entry = self.order[position];
+    [self.order removeObjectAtIndex:position];
+    if (position < self.orderPosition) self.orderPosition--;
+    [self.order insertObject:entry atIndex:MIN(self.orderPosition + 1,
+                                               (NSInteger)self.order.count)];
+    [self saveState];
+}
+
+- (void)playNextFile:(NSString *)fileName
+        infoProvider:(NSDictionary * (^)(NSString *))infoProvider
+      fileURLProvider:(NSURL * (^)(NSString *))fileURLProvider {
+    if (!fileName) return;
+    // Merge providers so the inserted track resolves metadata/URL
+    // even if it came from another folder listing.
+    NSDictionary * (^oldInfo)(NSString *) = self.infoProvider;
+    NSURL * (^oldURL)(NSString *) = self.fileURLProvider;
+    self.infoProvider = ^NSDictionary *(NSString *name) {
+        return (oldInfo ? oldInfo(name) : nil) ?: (infoProvider ? infoProvider(name) : nil);
+    };
+    self.fileURLProvider = ^NSURL *(NSString *name) {
+        NSURL *url = oldURL ? oldURL(name) : nil;
+        if (url && [[NSFileManager defaultManager] fileExistsAtPath:url.path]) return url;
+        return fileURLProvider ? fileURLProvider(name) : url;
+    };
+    NSMutableArray<NSString *> *queue = [self.queueFiles mutableCopy];
+    NSUInteger existing = [queue indexOfObject:fileName];
+    NSInteger queueIndex;
+    if (existing == NSNotFound) {
+        [queue addObject:fileName];
+        queueIndex = (NSInteger)queue.count - 1;
+    } else {
+        queueIndex = (NSInteger)existing;
+    }
+    self.queueFiles = queue;
+    [self.order removeObject:@(queueIndex)];
+    // Recompute current position after removal.
+    self.orderPosition = [self.order indexOfObject:@(self.index)];
+    if (self.orderPosition == NSNotFound) self.orderPosition = 0;
+    [self.order insertObject:@(queueIndex)
+                     atIndex:MIN(self.orderPosition + 1, (NSInteger)self.order.count)];
+    [self saveState];
 }
 
 #pragma mark - Now Playing / remote commands
@@ -675,6 +1053,7 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
     NSTimeInterval elapsed = CMTimeGetSeconds(self.player.currentTime);
     nowPlaying[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(isfinite(elapsed) ? elapsed : 0);
     nowPlaying[MPNowPlayingInfoPropertyPlaybackRate] = @(self.player.rate);
+    nowPlaying[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(self.rate > 0 ? self.rate : 1.0);
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nowPlaying;
 }
 
@@ -711,5 +1090,76 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
     center.nextTrackCommand.enabled = YES;
     center.previousTrackCommand.enabled = YES;
 }
+
+
+@implementation YTMUUpNextViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.tableView.backgroundColor = [UIColor colorWithWhite:0.04 alpha:1.0];
+    self.tableView.separatorColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
+}
+
+- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return [self.player upNextOrder].count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"upnext"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"upnext"];
+    }
+    NSArray<NSNumber *> *order = [self.player upNextOrder];
+    NSString *fileName = [self.player fileAtQueueIndex:order[indexPath.row].integerValue];
+    NSDictionary *info = [self.player infoForFile:fileName];
+    BOOL current = indexPath.row == [self.player upNextPosition];
+    cell.textLabel.text = info[@"title"] ?: [fileName stringByDeletingPathExtension];
+    cell.textLabel.textColor = current ? [UIColor systemRedColor] : [UIColor whiteColor];
+    cell.detailTextLabel.text = info[@"artist"];
+    cell.detailTextLabel.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.6];
+    cell.backgroundColor = [UIColor clearColor];
+    cell.accessoryType = current ? UITableViewCellAccessoryCheckmark
+                                 : UITableViewCellAccessoryNone;
+    cell.tintColor = [UIColor systemRedColor];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    [self.player jumpToOrderPosition:indexPath.row];
+    [self.tableView reloadData];
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.row == [self.player upNextPosition]) return nil;
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *remove = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleDestructive
+        title:LOC(@"REMOVE_FROM_QUEUE")
+        handler:^(UIContextualAction *action, UIView *sourceView,
+                  void (^completion)(BOOL)) {
+            [weakSelf.player removeOrderPosition:indexPath.row];
+            [weakSelf.tableView reloadData];
+            completion(YES);
+        }];
+    UIContextualAction *next = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal
+        title:LOC(@"PLAY_NEXT")
+        handler:^(UIContextualAction *action, UIView *sourceView,
+                  void (^completion)(BOOL)) {
+            [weakSelf.player moveOrderPositionToNext:indexPath.row];
+            [weakSelf.tableView reloadData];
+            completion(YES);
+        }];
+    next.backgroundColor = [UIColor systemBlueColor];
+    return [UISwipeActionsConfiguration configurationWithActions:@[remove, next]];
+}
+
+@end
 
 @end

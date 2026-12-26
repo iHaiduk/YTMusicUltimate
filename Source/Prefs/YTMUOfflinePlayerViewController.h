@@ -16,4 +16,16 @@
 + (instancetype)activePlayer;
 - (void)minimize;
 - (void)stopAndDismiss;
+// Resume support: set before presentation to restore position/modes.
+@property (nonatomic) NSTimeInterval restorePosition;
+@property (nonatomic) BOOL restoreShuffle;
+@property (nonatomic) NSInteger restoreRepeatMode;
+@property (nonatomic) double restoreRate;
+// Insert a track right after the current one ("play next" from library).
+- (void)playNextFile:(NSString *)fileName
+        infoProvider:(NSDictionary * (^)(NSString *fileName))infoProvider
+      fileURLProvider:(NSURL * (^)(NSString *fileName))fileURLProvider;
+// Saved queue/position/modes from the last session, or nil.
++ (NSDictionary *)savedState;
++ (void)clearSavedState;
 @end
