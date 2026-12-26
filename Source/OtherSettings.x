@@ -9,6 +9,8 @@
 @end
 
 #import "Utils/YTMUPrefs.h"
+#import "Headers/Localization.h"
+#import <Network/Network.h>
 
 // Headers stuff
 %hook YTLightweightCollectionController
@@ -77,12 +79,44 @@ BOOL isTabSelected = NO;
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     if (!isTabSelected) {
-        NSArray *pivotIdentifiers = @[@"FEmusic_home", @"FEmusic_immersive", @"FEmusic_explore", @"FEmusic_library_landing", @"BHdownloadsVC"];
+        isTabSelected = YES;
+        NSArray *pivotIdentifiers = @[@"FEmusic_home", @"FEmusic_immersive", @"FEmusic_explore", @"FEmusic_library_landing", @"FEytmu_downloads"];
         NSInteger startupPage = YTMUInt(@"startupPage");
         if (startupPage >= 0 && startupPage < (NSInteger)pivotIdentifiers.count) {
             [self selectItemWithPivotIdentifier:pivotIdentifiers[startupPage]];
         }
-        isTabSelected = YES;
+        // Offline start: with no connection the native tabs are just
+        // network errors, so land in the downloads library instead
+        // (when there is anything downloaded) and say why.
+        if (YTMUEnabled() && !YTMUBool(@"hideDownloadsTab")) {
+            nw_path_monitor_t monitor = nw_path_monitor_create();
+            __weak typeof(self) weakSelf = self;
+            nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+                nw_path_monitor_cancel(monitor);
+                if (nw_path_get_status(path) == nw_path_status_satisfied) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    NSURL *documentsURL = [[[NSFileManager defaultManager]
+                        URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
+                    NSURL *folder = [documentsURL URLByAppendingPathComponent:@"YTMusicUltimate"];
+                    NSArray *files = [[NSFileManager defaultManager]
+                        contentsOfDirectoryAtPath:folder.path error:nil];
+                    BOOL hasDownloads = NO;
+                    for (NSString *file in files) {
+                        if ([file hasSuffix:@".m4a"] || [file hasSuffix:@".mp3"]) {
+                            hasDownloads = YES; break;
+                        }
+                    }
+                    if (!hasDownloads) return;
+                    [weakSelf selectItemWithPivotIdentifier:@"FEytmu_downloads"];
+                    id toast = [[NSClassFromString(@"YTMToastController") alloc] init];
+                    if ([toast respondsToSelector:@selector(showMessage:)]) {
+                        [toast showMessage:LOC(@"OFFLINE_BANNER")];
+                    }
+                });
+            });
+            nw_path_monitor_set_queue(monitor, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
+            nw_path_monitor_start(monitor);
+        }
     }
 }
 %end

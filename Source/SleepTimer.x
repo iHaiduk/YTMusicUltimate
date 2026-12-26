@@ -87,12 +87,20 @@ static void sleepApplyFade(NSTimeInterval remaining) {
     } @catch (NSException *e) {}
 }
 
+static void sleepPostRemaining(void) {
+    NSTimeInterval remaining = sleepEndDate ? [sleepEndDate timeIntervalSinceNow] : 0;
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:@"YTMUSleepTimerChanged" object:nil
+        userInfo:@{@"remaining": @(MAX(remaining, 0))}];
+}
+
 static void sleepStop(void) {
     sleepGeneration++;
     [sleepTickTimer invalidate];
     sleepTickTimer = nil;
     sleepEndDate = nil;
     sleepRestoreVolume();
+    sleepPostRemaining();
 }
 
 static void sleepFire(void) {
@@ -112,6 +120,7 @@ static void sleepFire(void) {
 
 static void sleepTick(void) {
     if (!sleepEndDate) return;
+    sleepPostRemaining();
     NSTimeInterval remaining = [sleepEndDate timeIntervalSinceNow];
     if (remaining <= 0) {
         sleepFire();
@@ -131,6 +140,7 @@ static void sleepArm(NSInteger minutes) {
     sleepStop();
     if (minutes <= 0) return;
     sleepEndDate = [NSDate dateWithTimeIntervalSinceNow:(NSTimeInterval)minutes * 60.0];
+    sleepPostRemaining();
     // 1s tick on the main run loop (YouMod pattern); the playback-time hooks
     // below also tick, so expiry/fade stay accurate while the run loop is
     // suspended (locked screen, background audio).

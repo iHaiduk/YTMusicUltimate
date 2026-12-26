@@ -47,10 +47,26 @@
     return section == 3 ? LOC(@"LINKS") : nil;
 }
 
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // One-time onboarding: where settings live, how to download, and
+    // what safe mode is, before the user has to discover them by
+    // hitting the problems.
+    if (!YTMUBool(@"onboardingShown")) {
+        YTMUSetObject(@YES, @"onboardingShown");
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:LOC(@"ONBOARDING_TITLE")
+            message:LOC(@"ONBOARDING_BODY")
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CLOSE")
+            style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+    }
+}
+
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
-        return LOC(@"RESTART_FOOTER");
-    } if (section == 3) {
+    // Settings apply live now; the old "restart the app" footer is gone.
+    if (section == 3) {
         NSDictionary *infoDictionary = [[NSBundle mainBundle] infoDictionary];
         NSString *appVersion = infoDictionary[@"CFBundleShortVersionString"];
         return [NSString stringWithFormat:@"\nYouTubeMusic: v%@\nYTMusicUltimate: v%@", appVersion, @(OS_STRINGIFY(TWEAK_VERSION))];
@@ -73,7 +89,7 @@
         case 1:
             return 5;
         case 2:
-            return 3;
+            return 4;
         case 3:
             return 4;
         default:
@@ -141,6 +157,18 @@
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.imageView.image = [UIImage systemImageNamed:settingData[@"image"]];
 
+        return cell;
+    }
+
+    if (indexPath.section == 2 && indexPath.row == 3) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"resetSection"];
+        cell.textLabel.text = LOC(@"RESET_SETTINGS");
+        cell.textLabel.textColor = [UIColor systemRedColor];
+        cell.detailTextLabel.text = LOC(@"RESET_SETTINGS_DESC");
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.imageView.image = [UIImage systemImageNamed:@"arrow.counterclockwise"];
+        cell.imageView.tintColor = [UIColor systemRedColor];
         return cell;
     }
 
@@ -238,6 +266,10 @@
         [self importSettings];
     }
 
+    if (indexPath.section == 2 && indexPath.row == 3) {
+        [self confirmResetSettings];
+    }
+
     if (indexPath.section == 1) {
         NSArray *controllers = @[[PremiumSettingsController class],
                                  [PlayerSettingsController class],
@@ -310,6 +342,28 @@
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)confirmResetSettings {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:LOC(@"RESET_SETTINGS")
+        message:LOC(@"RESET_SETTINGS_CONFIRM")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
+        style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"YES")
+        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+            // Defaults = empty prefs, keeping only the master switch
+            // and the onboarding marker so neither flips under the user.
+            NSMutableDictionary *prefs = [NSMutableDictionary dictionary];
+            id master = YTMUAllPrefs()[@"YTMUltimateIsEnabled"];
+            if (master) prefs[@"YTMUltimateIsEnabled"] = master;
+            prefs[@"onboardingShown"] = @YES;
+            YTMUReplacePrefs(prefs);
+            [weakSelf.tableView reloadData];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)exportSettings {
     NSData *data = [NSJSONSerialization dataWithJSONObject:YTMUAllPrefs()
                                                    options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
@@ -335,7 +389,7 @@
     // numbers, bounded size — an import must not poison prefs.
     NSSet *stringKeys = [NSSet setWithArray:@[@"lastfmApiKey", @"lastfmSecret", @"lastfmSessionKey"]];
     NSDictionary *intRanges = @{@"audioVideoMode": @1, @"downloadQuality": @2, @"sbSkipMode": @1,
-                                @"sbCategoryMode": @1, @"seekTime": @4, @"startupPage": @4, @"sbDuration": @60};
+                                @"sbCategoryMode": @1, @"seekTime": @4, @"startupPage": @4, @"sbDuration": @60, @"librarySort": @2};
     NSSet *boolKeys = [NSSet setWithArray:@[@"YTMUltimateIsEnabled", @"backgroundDownload", @"backgroundPlayback", @"disableAutoRadio",
         @"downloadAudio", @"downloadCoverImage", @"hideCastButton", @"hideDownloadsTab", @"hideExploreTab",
         @"hideFilterButton", @"hideHistoryButton", @"hideHomeTab", @"hideLibraryTab", @"hideSamplesTab",
