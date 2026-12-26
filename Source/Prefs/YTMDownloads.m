@@ -250,7 +250,13 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     BOOL embeddedInTab = self.folderType == YTMUFolderRoot &&
         self.parentViewController != nil &&
         self.parentViewController != (UIViewController *)self.navigationController;
-    CGFloat offset = embeddedInTab ? 72 : 0;
+    // Measured on the user's device screenshots (1206px wide @3x =
+    // 402pt, safe-area top 62pt): Music bar content ends ~103pt,
+    // target search field top 408px = 136pt, Play all top 558px =
+    // 186pt. Search sits at panel+4 and Play all at panel+54, so
+    // panel top must be 132pt = safe area + 70. The panel starts
+    // below the avatar/bar and cannot cover or block it.
+    CGFloat offset = embeddedInTab ? 70 : 0;
     if (fabs(self.panelTopConstraint.constant - offset) > 0.5) {
         self.panelTopConstraint.constant = offset;
     }
