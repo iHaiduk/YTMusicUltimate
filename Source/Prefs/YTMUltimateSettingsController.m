@@ -336,7 +336,7 @@
     NSSet *stringKeys = [NSSet setWithArray:@[@"lastfmApiKey", @"lastfmSecret", @"lastfmSessionKey"]];
     NSDictionary *intRanges = @{@"audioVideoMode": @1, @"downloadQuality": @2, @"sbSkipMode": @1,
                                 @"sbCategoryMode": @1, @"seekTime": @4, @"startupPage": @4, @"sbDuration": @60};
-    NSSet *boolKeys = [NSSet setWithArray:@[@"YTMUltimateIsEnabled", @"backgroundPlayback", @"disableAutoRadio",
+    NSSet *boolKeys = [NSSet setWithArray:@[@"YTMUltimateIsEnabled", @"backgroundDownload", @"backgroundPlayback", @"disableAutoRadio",
         @"downloadAudio", @"downloadCoverImage", @"hideCastButton", @"hideDownloadsTab", @"hideExploreTab",
         @"hideFilterButton", @"hideHistoryButton", @"hideHomeTab", @"hideLibraryTab", @"hideSamplesTab",
         @"lastfmEnabled", @"lowContrast", @"noAds", @"noStickyHeaders", @"noTabBarLabels", @"offlineAutoplayNext",

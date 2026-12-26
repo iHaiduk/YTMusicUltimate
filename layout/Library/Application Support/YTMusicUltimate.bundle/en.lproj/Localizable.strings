@@ -150,3 +150,7 @@
 "SAFE_MODE_DESC" = "Tweak disabled after repeated crashes. Tap to reset";
 "SAFE_MODE_RESET_CONFIRM" = "Turn safe mode off and re-enable the tweak?";
 "EXPORT_FAILED" = "Export failed: settings contain a value that cannot be exported.";
+"BACKGROUND_DOWNLOAD" = "Background download";
+"BACKGROUND_DOWNLOAD_DESC" = "Downloads keep going with the screen locked or the app in the background";
+"DOWNLOAD_DONE" = "Download complete";
+"DOWNLOAD_FAILED" = "Download failed";

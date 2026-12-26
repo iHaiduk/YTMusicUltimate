@@ -219,3 +219,7 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
     });
 }
 %end
+
+%ctor {
+    if (!YTMUAllPrefs()[@"backgroundDownload"]) YTMUSetObject(@(1), @"backgroundDownload");
+}

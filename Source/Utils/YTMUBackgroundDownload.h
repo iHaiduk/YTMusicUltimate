@@ -1,0 +1,41 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import "MBProgressHUD/MBProgressHUD.h"
+
+// Background audio downloads.
+//
+// The legacy path runs MobileFFmpeg inside the app process, so iOS
+// suspends the download as soon as no music is playing. Here the file
+// transfer belongs to a background NSURLSession instead: the system
+// downloads the HLS audio segments, which keeps working with the screen
+// locked / app backgrounded and survives the app being killed (the
+// session relaunches the app to deliver events; see the
+// handleEventsForBackgroundURLSession swizzle in the .m).
+//
+// Job state is persisted to Documents/YTMusicUltimate/.download-queue.plist
+// and segment files to Documents/YTMusicUltimate/.parts/<job>/, so an
+// interrupted queue resumes on the next launch. FFmpeg is only used for
+// the final local remux of the concatenated segments into .m4a.
+@interface YTMUBackgroundDownloadManager : NSObject
+
++ (instancetype)sharedManager;
+
+// Enqueues (or finds already queued) a job for the HLS audio rendition
+// playlist URL chosen by Downloading.x. fallback runs on the main queue
+// if the playlist cannot be used for background download (unparseable,
+// encrypted, empty) so the caller can use the legacy in-process path.
+- (void)enqueueJobWithID:(NSString *)jobID
+               mediaName:(NSString *)mediaName
+                duration:(NSInteger)duration
+             playlistURL:(NSString *)playlistURL
+                     hud:(MBProgressHUD *)hud
+                fallback:(void (^)(void))fallback;
+
+- (void)cancelJobWithID:(NSString *)jobID;
+
+// Reattach to the background session, recreate missing segment tasks and
+// remux anything that finished downloading while we were gone. Safe to
+// call repeatedly; called on launch and on every foregrounding.
+- (void)resumePendingJobs;
+
+@end

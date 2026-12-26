@@ -1,4 +1,6 @@
 #import "FFMpegDownloader.h"
+#import "Utils/YTMUPrefs.h"
+#import "Utils/YTMUBackgroundDownload.h"
 
 // Download queue: MobileFFmpeg execution is global, so jobs run strictly
 // one at a time. Each job is @{@"downloader": FFMpegDownloader, @"url": …};
@@ -9,8 +11,10 @@ static NSUInteger YTMUDownloadJobCounter;
 static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
 
 @interface FFMpegDownloader ()
+@property (nonatomic, copy) NSString *backgroundJobID;
 - (void)runDownload:(NSString *)audioURL;
 - (void)finishDownload;
+- (void)downloadAudioLegacy:(NSString *)audioURL;
 @end
 
 @implementation FFMpegDownloader {
@@ -30,6 +34,38 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
 
 - (void)downloadAudio:(NSString *)audioURL {
     if (audioURL.length == 0) return;
+    // Background download is on unless explicitly turned off: the
+    // system transfers HLS segments, so locking the screen or leaving
+    // the app no longer freezes the download. The manager falls back
+    // to the legacy in-process path for unusable playlists.
+    BOOL background = YTMUAllPrefs()[@"backgroundDownload"] == nil || YTMUBool(@"backgroundDownload");
+    if (background && self.tempName.length > 0) {
+        self.backgroundJobID = self.tempName;
+        if (!self.hud) self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
+        self.hud.mode = MBProgressHUDModeAnnularDeterminate;
+        self.hud.progress = 0;
+        self.hud.label.text = LOC(@"DOWNLOADING");
+        [self.hud.button setTitle:LOC(@"CANCEL") forState:UIControlStateNormal];
+        [self.hud.button removeTarget:nil action:NULL forControlEvents:UIControlEventTouchUpInside];
+        [self.hud.button addTarget:self action:@selector(cancelDownloading:) forControlEvents:UIControlEventTouchUpInside];
+        __weak typeof(self) weakSelf = self;
+        [[YTMUBackgroundDownloadManager sharedManager]
+            enqueueJobWithID:self.tempName
+                   mediaName:self.mediaName
+                    duration:self.duration
+                 playlistURL:audioURL
+                         hud:self.hud
+                    fallback:^{
+                        __strong typeof(weakSelf) strongSelf = weakSelf;
+                        strongSelf.backgroundJobID = nil;
+                        [strongSelf downloadAudioLegacy:audioURL];
+                    }];
+        return;
+    }
+    [self downloadAudioLegacy:audioURL];
+}
+
+- (void)downloadAudioLegacy:(NSString *)audioURL {
     if (!YTMUDownloadQueue) YTMUDownloadQueue = [NSMutableArray array];
     // Re-tapping the same track must not queue it twice.
     for (NSDictionary *job in YTMUDownloadQueue) {
@@ -208,6 +244,12 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
 }
 
 - (void)cancelDownloading:(UIButton *)sender {
+    if (self.backgroundJobID) {
+        [[YTMUBackgroundDownloadManager sharedManager] cancelJobWithID:self.backgroundJobID];
+        self.backgroundJobID = nil;
+        [self.hud hideAnimated:YES];
+        return;
+    }
     if (finished || YTMUDownloadQueue.firstObject[@"downloader"] != self) return;
     NSUInteger job = jobID;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{

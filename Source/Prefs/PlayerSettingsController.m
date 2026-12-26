@@ -32,7 +32,7 @@
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 8;
+        case 0: return 9;
         case 1: return 3;
         case 2: return 4;
         case 3: return 2;
@@ -75,7 +75,8 @@
             @{@"title": LOC(@"VOLBAR"), @"desc": LOC(@"VOLBAR_DESC"), @"key": @"volBar"},
             @{@"title": LOC(@"NO_AUTORADIO"), @"desc": LOC(@"NO_AUTORADIO_DESC"), @"key": @"disableAutoRadio"},
             @{@"title": LOC(@"SKIP_CONTENT_WARNING"), @"desc": LOC(@"SKIP_CONTENT_WARNING_DESC"), @"key": @"skipWarning"},
-            @{@"title": LOC(@"OFFLINE_AUTOPLAY_NEXT"), @"desc": LOC(@"OFFLINE_AUTOPLAY_NEXT_DESC"), @"key": @"offlineAutoplayNext"}
+            @{@"title": LOC(@"OFFLINE_AUTOPLAY_NEXT"), @"desc": LOC(@"OFFLINE_AUTOPLAY_NEXT_DESC"), @"key": @"offlineAutoplayNext"},
+            @{@"title": LOC(@"BACKGROUND_DOWNLOAD"), @"desc": LOC(@"BACKGROUND_DOWNLOAD_DESC"), @"key": @"backgroundDownload"}
         ];
 
         NSDictionary *data = settingsData[indexPath.row];
@@ -90,7 +91,8 @@
         switchControl.onTintColor = [UIColor colorWithRed:30.0/255.0 green:150.0/255.0 blue:245.0/255.0 alpha:1.0];
         [switchControl addTarget:self action:@selector(toggleSwitch:) forControlEvents:UIControlEventValueChanged];
         switchControl.tag = indexPath.row;
-        switchControl.on = YTMUBool(data[@"key"]);
+        switchControl.on = [data[@"key"] isEqualToString:@"backgroundDownload"] && YTMUAllPrefs()[@"backgroundDownload"] == nil
+            ? YES : YTMUBool(data[@"key"]);
         cell.accessoryView = switchControl;
 
         return cell;
@@ -343,6 +345,7 @@
         @{@"key": @"disableAutoRadio"},
         @{@"key": @"skipWarning"},
         @{@"key": @"offlineAutoplayNext"},
+        @{@"key": @"backgroundDownload"},
     ];
 
     YTMUSetObject(@([sender isOn]), settingsData[sender.tag][@"key"]);
