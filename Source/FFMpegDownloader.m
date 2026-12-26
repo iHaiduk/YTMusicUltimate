@@ -39,10 +39,17 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
     // Already downloaded: never silently re-download/overwrite.
     NSURL *documentsURL = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
                                                                    inDomains:NSUserDomainMask] lastObject];
-    NSURL *existingURL = [documentsURL URLByAppendingPathComponent:
-                          [NSString stringWithFormat:@"YTMusicUltimate/%@.m4a", self.mediaName]];
-    if (self.mediaName.length > 0 &&
-        [[NSFileManager defaultManager] fileExistsAtPath:existingURL.path]) {
+    BOOL alreadyExists = NO;
+    if (self.mediaName.length > 0) {
+        for (NSString *ext in @[@"m4a", @"mp3"]) {
+            NSURL *existingURL = [documentsURL URLByAppendingPathComponent:
+                [NSString stringWithFormat:@"YTMusicUltimate/%@.%@", self.mediaName, ext]];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:existingURL.path]) {
+                alreadyExists = YES; break;
+            }
+        }
+    }
+    if (alreadyExists) {
         [[YTMUDownloadBanner sharedBanner] showDoneForJobID:self.tempName ?: self.mediaName
                                                       title:LOC(@"ALREADY_DOWNLOADED")];
         return;

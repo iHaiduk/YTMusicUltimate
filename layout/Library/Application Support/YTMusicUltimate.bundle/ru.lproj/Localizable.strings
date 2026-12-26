@@ -196,7 +196,6 @@
 "UP_NEXT" = "Далее";
 "REMOVE_FROM_QUEUE" = "Убрать из очереди";
 "SPEED" = "Скорость";
-"SLEEP_TIMER" = "Таймер сна";
 "SLEEP_OFF" = "Выкл";
 "MINUTES_SHORT" = "%ld мин";
 "BROKEN_FILE" = "Этот файл нельзя проиграть, пропускаю";

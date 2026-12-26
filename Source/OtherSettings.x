@@ -82,7 +82,10 @@ BOOL isTabSelected = NO;
         isTabSelected = YES;
         NSArray *pivotIdentifiers = @[@"FEmusic_home", @"FEmusic_immersive", @"FEmusic_explore", @"FEmusic_library_landing", @"FEytmu_downloads"];
         NSInteger startupPage = YTMUInt(@"startupPage");
-        if (startupPage >= 0 && startupPage < (NSInteger)pivotIdentifiers.count) {
+        BOOL downloadsStartup = startupPage == 4 &&
+            (!YTMUEnabled() || YTMUBool(@"hideDownloadsTab"));
+        if (!downloadsStartup && startupPage >= 0 &&
+            startupPage < (NSInteger)pivotIdentifiers.count) {
             [self selectItemWithPivotIdentifier:pivotIdentifiers[startupPage]];
         }
         // Offline start: with no connection the native tabs are just

@@ -195,7 +195,6 @@
 "UP_NEXT" = "Up next";
 "REMOVE_FROM_QUEUE" = "Remove from queue";
 "SPEED" = "Speed";
-"SLEEP_TIMER" = "Sleep timer";
 "SLEEP_OFF" = "Off";
 "MINUTES_SHORT" = "%ld min";
 "BROKEN_FILE" = "This file cannot be played, skipping";

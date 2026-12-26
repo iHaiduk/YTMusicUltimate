@@ -2,6 +2,7 @@
 #import "../Utils/YTMUPrefs.h"
 #import "YTMUOfflinePlayerViewController.h"
 #import "../Utils/YTMUBackgroundDownload.h"
+#import <objc/runtime.h>
 
 typedef NS_ENUM(NSInteger, YTMUFolderType) {
     YTMUFolderRoot = 0,
@@ -26,6 +27,8 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 @property (nonatomic, strong) UIView *undoBar;
 @property (nonatomic, strong) NSTimer *undoTimer;
 @property (nonatomic, copy) NSString *undoFileName;
+@property (nonatomic, strong) UILabel *sizeLabel;
+@property (nonatomic, strong) NSDictionary *cachedSavedState;
 @end
 
 @implementation YTMDownloads
@@ -141,12 +144,12 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
             NSTimeInterval seconds = CMTimeGetSeconds(asset.duration);
             if (seconds > 0 && isfinite(seconds)) live[@"duration"] = @(seconds);
             if (!self.tableView) return;
-            BOOL albumChanged = ![previousAlbum isEqualToString:live[@"album"]];
-            if ((artistChanged || albumChanged) && self.folderType == YTMUFolderRoot) {
-                [self.tableView reloadData]; // regroup folders
-                return;
-            }
-            [self.tableView reloadData];
+            (void)artistChanged; (void)previousAlbum;
+            // Regroup/resort with the landed metadata, coalesced so a
+            // cold library does not reload once per file.
+            [NSObject cancelPreviousPerformRequestsWithTarget:self
+                selector:@selector(reloadData) object:nil];
+            [self performSelector:@selector(reloadData) withObject:nil afterDelay:0.3];
         });
     }];
     return info;
@@ -205,6 +208,10 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
         [self.tableView.widthAnchor constraintEqualToAnchor:self.view.widthAnchor],
         [self.tableView.heightAnchor constraintEqualToAnchor:self.view.heightAnchor]
     ]];
+    // A delete interrupted by app kill leaves .trash behind; purge it
+    // so it neither eats space nor blocks a future delete of the name.
+    [[NSFileManager defaultManager] removeItemAtURL:
+        [[self downloadsFolderURL] URLByAppendingPathComponent:@".trash"] error:nil];
     [self refreshAudioFiles];
     [self buildHeader];
     [self maybeShowEmptyState];
@@ -216,6 +223,7 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    self.cachedSavedState = [YTMUOfflinePlayerViewController savedState];
     [self refreshAudioFiles];
     [self buildHeader];
     [self.tableView reloadData];
@@ -241,6 +249,10 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 }
 
 - (void)buildHeader {
+    if (self.tableView.tableHeaderView) {
+        [self updateSizeLabel];
+        return;
+    }
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 118)];
     UISearchBar *search = [[UISearchBar alloc] init];
     search.placeholder = LOC(@"SEARCH_DOWNLOADS");
@@ -259,14 +271,7 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     [header addSubview:menu];
 
     UILabel *sizeLabel = [[UILabel alloc] init];
-    unsigned long long total = 0;
-    for (NSString *file in self.allAudioFiles) {
-        total += [[self metadataForFile:file][@"fileSize"] unsignedLongLongValue];
-    }
-    NSString *size = [NSByteCountFormatter stringFromByteCount:(long long)total
-                                                    countStyle:NSByteCountFormatterCountStyleFile];
-    sizeLabel.text = [NSString stringWithFormat:LOC(@"LIBRARY_SIZE"),
-                      (unsigned long)self.allAudioFiles.count, size];
+    self.sizeLabel = sizeLabel;
     sizeLabel.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.55];
     sizeLabel.font = [UIFont systemFontOfSize:12];
     sizeLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -293,6 +298,24 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
         [sizeLabel.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
     ]];
     self.tableView.tableHeaderView = header;
+    [self updateSizeLabel];
+}
+
+- (void)updateSizeLabel {
+    // Scoped to what is on screen: whole library at root, folder inside.
+    NSArray<NSString *> *scoped = self.folderType == YTMUFolderRoot
+        ? self.allAudioFiles : self.audioFiles;
+    unsigned long long total = 0;
+    NSURL *folder = [self downloadsFolderURL];
+    for (NSString *file in scoped) {
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:[folder URLByAppendingPathComponent:file].path error:nil];
+        total += [attrs fileSize];
+    }
+    NSString *size = [NSByteCountFormatter stringFromByteCount:(long long)total
+                                                    countStyle:NSByteCountFormatterCountStyleFile];
+    self.sizeLabel.text = [NSString stringWithFormat:LOC(@"LIBRARY_SIZE"),
+                           (unsigned long)scoped.count, size];
 }
 
 - (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
@@ -326,15 +349,18 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             [weakSelf openQueue];
         }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:LOC(@"SHARE_ALL")
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [weakSelf shareAll:nil];
-        }]];
-    // Destructive actions live in the menu, not under the user's finger.
-    [sheet addAction:[UIAlertAction actionWithTitle:LOC(@"REMOVE_ALL")
-        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-            [weakSelf removeAll];
-        }]];
+    if (self.folderType == YTMUFolderRoot) {
+        [sheet addAction:[UIAlertAction actionWithTitle:LOC(@"SHARE_ALL")
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [weakSelf shareAll:nil];
+            }]];
+        // Destructive actions live in the menu, not under the user's
+        // finger, and only at the root where "all" means the library.
+        [sheet addAction:[UIAlertAction actionWithTitle:LOC(@"REMOVE_ALL")
+            style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+                [weakSelf removeAll];
+            }]];
+    }
     [sheet addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
         style:UIAlertActionStyleCancel handler:nil]];
     sheet.popoverPresentationController.sourceView = sender;
@@ -493,7 +519,7 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     if (self.folderType != YTMUFolderRoot) return @[@3];
     if (self.searchText.length > 0) return @[@3];
     NSMutableArray *kinds = [NSMutableArray array];
-    if ([YTMUOfflinePlayerViewController savedState]) [kinds addObject:@0]; // continue
+    if (self.cachedSavedState) [kinds addObject:@0]; // continue
     if ([self folderNamesForType:YTMUFolderAlbum].count > 0) [kinds addObject:@1];
     if ([self folderNamesForType:YTMUFolderArtist].count > 0) [kinds addObject:@2];
     [kinds addObject:@3];
@@ -535,7 +561,7 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     NSInteger kind = [self kindForSection:indexPath.section];
 
     if (kind == 0) {
-        NSDictionary *state = [YTMUOfflinePlayerViewController savedState];
+        NSDictionary *state = self.cachedSavedState;
         cell.textLabel.text = [state[@"title"] length] > 0 ? state[@"title"] : LOC(@"CONTINUE_LISTENING");
         cell.detailTextLabel.text = state[@"artist"];
         cell.imageView.image = [UIImage systemImageNamed:@"play.circle.fill"];
@@ -577,22 +603,25 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([self kindForSection:indexPath.section] != 3) return nil;
+    // Capture the file, not the row: metadata landing in the
+    // background regroups sections and rows move.
+    NSString *fileName = self.audioFiles[indexPath.row];
     __weak typeof(self) weakSelf = self;
     UIContextualAction *share = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
         title:@"" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
-            [weakSelf showActivityViewControllerForIndexPath:indexPath]; done(YES);
+            [weakSelf shareFile:fileName]; done(YES);
         }];
     share.image = [UIImage systemImageNamed:@"square.and.arrow.up"];
     share.backgroundColor = [UIColor systemBlueColor];
     UIContextualAction *rename = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
         title:@"" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
-            [weakSelf renameFileForIndexPath:indexPath]; done(YES);
+            [weakSelf renameFile:fileName]; done(YES);
         }];
     rename.image = [UIImage systemImageNamed:@"pencil"];
     rename.backgroundColor = [UIColor systemOrangeColor];
     UIContextualAction *delete = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
         title:@"" handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
-            [weakSelf deleteFileForIndexPath:indexPath]; done(YES);
+            [weakSelf deleteFile:fileName]; done(YES);
         }];
     delete.image = [UIImage systemImageNamed:@"trash"];
     UISwipeActionsConfiguration *config =
@@ -606,6 +635,7 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
     contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint)point {
     if ([self kindForSection:indexPath.section] != 3) return nil;
+    NSString *fileName = self.audioFiles[indexPath.row];
     __weak typeof(self) weakSelf = self;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
         actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
@@ -613,29 +643,32 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
             [actions addObject:[UIAction actionWithTitle:LOC(@"PLAY")
                 image:[UIImage systemImageNamed:@"play.fill"] identifier:nil
                 handler:^(__kindof UIAction *action) {
-                    [weakSelf playFiles:weakSelf.audioFiles startIndex:indexPath.row shuffle:NO];
+                    NSUInteger row = [weakSelf.audioFiles indexOfObject:fileName];
+                    if (row != NSNotFound) {
+                        [weakSelf playFiles:weakSelf.audioFiles startIndex:(NSInteger)row shuffle:NO];
+                    }
                 }]];
             if ([YTMUOfflinePlayerViewController activePlayer]) {
                 [actions addObject:[UIAction actionWithTitle:LOC(@"PLAY_NEXT")
                     image:[UIImage systemImageNamed:@"text.line.first.and.arrowtriangle.forward"]
                     identifier:nil handler:^(__kindof UIAction *action) {
-                        [weakSelf playNextAtIndexPath:indexPath];
+                        [weakSelf playNextFile:fileName];
                     }]];
             }
             [actions addObject:[UIAction actionWithTitle:LOC(@"SHARE")
                 image:[UIImage systemImageNamed:@"square.and.arrow.up"] identifier:nil
                 handler:^(__kindof UIAction *action) {
-                    [weakSelf showActivityViewControllerForIndexPath:indexPath];
+                    [weakSelf shareFile:fileName];
                 }]];
             [actions addObject:[UIAction actionWithTitle:LOC(@"RENAME")
                 image:[UIImage systemImageNamed:@"pencil"] identifier:nil
                 handler:^(__kindof UIAction *action) {
-                    [weakSelf renameFileForIndexPath:indexPath];
+                    [weakSelf renameFile:fileName];
                 }]];
             UIAction *delete = [UIAction actionWithTitle:LOC(@"DELETE")
                 image:[UIImage systemImageNamed:@"trash"] identifier:nil
                 handler:^(__kindof UIAction *action) {
-                    [weakSelf deleteFileForIndexPath:indexPath];
+                    [weakSelf deleteFile:fileName];
                 }];
             delete.attributes = UIMenuElementAttributesDestructive;
             [actions addObject:delete];
@@ -669,8 +702,7 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
             shuffle:YES];
 }
 
-- (void)playNextAtIndexPath:(NSIndexPath *)indexPath {
-    NSString *file = self.audioFiles[indexPath.row];
+- (void)playNextFile:(NSString *)file {
     NSURL *folderURL = [self downloadsFolderURL];
     NSDictionary *info = [self metadataForFile:file];
     [[YTMUOfflinePlayerViewController activePlayer] playNextFile:file
@@ -691,7 +723,14 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
         }
     }
     if (existing.count == 0) return;
-    NSInteger index = MIN(MAX([state[@"index"] integerValue], 0), (NSInteger)existing.count - 1);
+    // Remap by file name: deleted files must not shift the resume
+    // point onto a different track.
+    NSArray<NSString *> *savedQueue = state[@"queueFiles"];
+    NSInteger savedIndex = MIN(MAX([state[@"index"] integerValue], 0),
+                               (NSInteger)savedQueue.count - 1);
+    NSString *currentFile = savedQueue[savedIndex];
+    NSUInteger found = [existing indexOfObject:currentFile];
+    NSInteger index = found == NSNotFound ? 0 : (NSInteger)found;
     YTMUOfflinePlayerViewController *player = [[YTMUOfflinePlayerViewController alloc] init];
     player.queueFiles = existing;
     player.startIndex = index;
@@ -699,6 +738,18 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     player.restoreShuffle = [state[@"shuffle"] boolValue];
     player.restoreRepeatMode = [state[@"repeatMode"] integerValue];
     player.restoreRate = [state[@"rate"] doubleValue];
+    NSMutableArray<NSString *> *orderFiles = [NSMutableArray array];
+    for (NSNumber *entry in state[@"order"]) {
+        NSInteger idx = entry.integerValue;
+        if (idx >= 0 && idx < (NSInteger)savedQueue.count &&
+            [existing containsObject:savedQueue[idx]]) {
+            [orderFiles addObject:savedQueue[idx]];
+        }
+    }
+    for (NSString *file in existing) {
+        if (![orderFiles containsObject:file]) [orderFiles addObject:file];
+    }
+    player.restoreOrderFiles = orderFiles;
     NSMutableDictionary *infoSnapshot = [NSMutableDictionary dictionary];
     for (NSString *file in existing) infoSnapshot[file] = [self metadataForFile:file];
     player.infoProvider = ^NSDictionary *(NSString *fileName) { return infoSnapshot[fileName]; };
@@ -741,15 +792,12 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 
 #pragma mark - File actions
 
-- (void)showActivityViewControllerForIndexPath:(NSIndexPath *)indexPath {
-    NSURL *audioURL = [[self downloadsFolderURL]
-        URLByAppendingPathComponent:self.audioFiles[indexPath.row]];
-    [self activityControllerWithObjects:@[audioURL]
-                                 sender:[self.tableView cellForRowAtIndexPath:indexPath]];
+- (void)shareFile:(NSString *)fileName {
+    NSURL *audioURL = [[self downloadsFolderURL] URLByAppendingPathComponent:fileName];
+    [self activityControllerWithObjects:@[audioURL] sender:self.tableView.tableHeaderView];
 }
 
-- (void)renameFileForIndexPath:(NSIndexPath *)indexPath {
-    NSString *fileName = self.audioFiles[indexPath.row];
+- (void)renameFile:(NSString *)fileName {
     NSURL *folderURL = [self downloadsFolderURL];
     NSURL *audioURL = [folderURL URLByAppendingPathComponent:fileName];
     NSURL *coverURL = [folderURL URLByAppendingPathComponent:
@@ -773,7 +821,9 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
             [NSString stringWithFormat:@"%@.png", newName]];
         NSError *error = nil;
         [[NSFileManager defaultManager] moveItemAtURL:audioURL toURL:newAudioURL error:&error];
-        [[NSFileManager defaultManager] moveItemAtURL:coverURL toURL:newCoverURL error:nil];
+        if (!error) {
+            [[NSFileManager defaultManager] moveItemAtURL:coverURL toURL:newCoverURL error:nil];
+        }
         if (!error) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf.metadataCache removeObjectForKey:fileName];
@@ -812,11 +862,11 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     [self.undoBar removeFromSuperview];
     self.undoBar = nil;
 }
-- (void)deleteFileForIndexPath:(NSIndexPath *)indexPath {
+- (void)deleteFile:(NSString *)fileName {
     [self purgeUndo];
-    NSString *fileName = self.audioFiles[indexPath.row];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *folderURL = [self downloadsFolderURL];
+    [fm removeItemAtURL:[[self trashURL] URLByAppendingPathComponent:fileName] error:nil];
     BOOL moved = [fm moveItemAtURL:[folderURL URLByAppendingPathComponent:fileName]
                              toURL:[[self trashURL] URLByAppendingPathComponent:fileName]
                              error:nil];
@@ -872,6 +922,7 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     if (fileName.length == 0) return;
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *folderURL = [self downloadsFolderURL];
+    [fm removeItemAtURL:[folderURL URLByAppendingPathComponent:fileName] error:nil];
     [fm moveItemAtURL:[[self trashURL] URLByAppendingPathComponent:fileName]
                 toURL:[folderURL URLByAppendingPathComponent:fileName] error:nil];
     [fm moveItemAtURL:[[self trashURL] URLByAppendingPathComponent:
@@ -940,6 +991,7 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.tableView.backgroundColor = [UIColor colorWithRed:3/255.0 green:3/255.0 blue:3/255.0 alpha:1.0];
+    self.navigationItem.leftItemsSupplementBackButton = YES;
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh)
         name:YTMUDownloadQueueChangedNotification object:nil];
     [self refreshBarButton];
@@ -1009,7 +1061,8 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     if ([job[@"status"] isEqualToString:@"failed"]) {
         UIButton *retry = [UIButton buttonWithType:UIButtonTypeSystem];
         [retry setTitle:LOC(@"RETRY") forState:UIControlStateNormal];
-        retry.tag = indexPath.row;
+        objc_setAssociatedObject(retry, "ytmuJobID", job[@"id"],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [retry addTarget:self action:@selector(retryTapped:) forControlEvents:UIControlEventTouchUpInside];
         [retry sizeToFit];
         cell.accessoryView = retry;
@@ -1023,10 +1076,8 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     return cell;
 }
 - (void)retryTapped:(UIButton *)sender {
-    NSArray<NSDictionary *> *jobs = [self jobs];
-    if (sender.tag < (NSInteger)jobs.count) {
-        [[YTMUBackgroundDownloadManager sharedManager] retryJobWithID:jobs[sender.tag][@"id"]];
-    }
+    NSString *jobID = objc_getAssociatedObject(sender, "ytmuJobID");
+    if (jobID) [[YTMUBackgroundDownloadManager sharedManager] retryJobWithID:jobID];
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {

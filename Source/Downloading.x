@@ -11,6 +11,7 @@
 #import "Headers/ELMNodeController.h"
 
 #import "Utils/YTMUPrefs.h"
+#import <objc/runtime.h>
 
 @interface UIView ()
 - (UIViewController *)_viewControllerForAncestor;
@@ -228,10 +229,43 @@ static NSString *YTMUProbeString(id object, NSArray<NSString *> *keys) {
 // current track's file is already in the library, so the user sees
 // the state before tapping download (the tap itself also no-ops with
 // a banner, see FFMpegDownloader).
+%hook YTPlayerViewController
+- (void)playbackController:(id)arg1 didActivateVideo:(id)arg2 withPlaybackData:(id)arg3 {
+    %orig;
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:@"YTMUTrackChanged" object:nil];
+}
+%end
+
 %hook YTMNowPlayingViewController
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
-    if (!YTMU(@"downloadAudio")) return;
+    if (!YTMU(@"downloadAudio")) {
+        [self.view viewWithTag:0x59544D55].hidden = YES;
+        return;
+    }
+    if (!objc_getAssociatedObject(self, "ytmuDownloadedPillObserved")) {
+        objc_setAssociatedObject(self, "ytmuDownloadedPillObserved", @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [[NSNotificationCenter defaultCenter] addObserver:self
+            selector:@selector(ytmuRefreshDownloadedPill)
+            name:@"YTMUTrackChanged" object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+            selector:@selector(ytmuRefreshDownloadedPill)
+            name:@"YTMUDownloadQueueChanged" object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+            selector:@selector(ytmuRefreshDownloadedPill)
+            name:@"ReloadDataNotification" object:nil];
+    }
+    [self ytmuRefreshDownloadedPill];
+}
+
+%new
+- (void)ytmuRefreshDownloadedPill {
+    if (!YTMU(@"downloadAudio")) {
+        [self.view viewWithTag:0x59544D55].hidden = YES;
+        return;
+    }
     UILabel *pill = [self.view viewWithTag:0x59544D55];
     if (!pill) {
         pill = [[UILabel alloc] init];
@@ -264,9 +298,13 @@ static NSString *YTMUProbeString(id object, NSArray<NSString *> *keys) {
         if (title.length > 0 && author.length > 0) {
             NSURL *documentsURL = [[[NSFileManager defaultManager]
                 URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
-            NSURL *fileURL = [documentsURL URLByAppendingPathComponent:
-                [NSString stringWithFormat:@"YTMusicUltimate/%@ - %@.m4a", author, title]];
-            downloaded = [[NSFileManager defaultManager] fileExistsAtPath:fileURL.path];
+            for (NSString *ext in @[@"m4a", @"mp3"]) {
+                NSURL *fileURL = [documentsURL URLByAppendingPathComponent:
+                    [NSString stringWithFormat:@"YTMusicUltimate/%@ - %@.%@", author, title, ext]];
+                if ([[NSFileManager defaultManager] fileExistsAtPath:fileURL.path]) {
+                    downloaded = YES; break;
+                }
+            }
         }
     } @catch (NSException *e) {}
     pill.hidden = !downloaded;

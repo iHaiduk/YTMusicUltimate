@@ -101,7 +101,8 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
 
 - (void)saveState {
     if (self.queueFiles.count == 0 || self.stopped) return;
-    NSTimeInterval position = CMTimeGetSeconds(self.player.currentTime);
+    NSTimeInterval position = self.restorePosition > 1
+        ? self.restorePosition : CMTimeGetSeconds(self.player.currentTime);
     NSDictionary *state = @{
         @"queueFiles": self.queueFiles,
         @"index": @(self.index),
@@ -136,6 +137,20 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
     self.repeatMode = MIN(MAX(self.restoreRepeatMode, 0), 2);
     self.rate = self.restoreRate > 0 ? MIN(MAX(self.restoreRate, 0.25), 3.0) : 1.0;
     [self rebuildOrderKeepingCurrent];
+    if (self.restoreOrderFiles.count == self.queueFiles.count) {
+        NSMutableArray<NSNumber *> *restored = [NSMutableArray array];
+        for (NSString *file in self.restoreOrderFiles) {
+            NSUInteger idx = [self.queueFiles indexOfObject:file];
+            if (idx != NSNotFound && ![restored containsObject:@(idx)]) {
+                [restored addObject:@(idx)];
+            }
+        }
+        if (restored.count == self.queueFiles.count) {
+            self.order = restored;
+            self.orderPosition = [self.order indexOfObject:@(self.index)];
+            if (self.orderPosition == NSNotFound) self.orderPosition = 0;
+        }
+    }
     [self setupInterruptionObservers];
     [self buildUI];
     [self setupRemoteCommands];
@@ -372,9 +387,12 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
               context:(__bridge void *)item];
     if (self.restorePosition > 1) {
         NSTimeInterval target = self.restorePosition;
-        self.restorePosition = 0;
+        __weak typeof(self) weakSelf = self;
         [self.player seekToTime:CMTimeMakeWithSeconds(target, NSEC_PER_SEC)
-                toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+                toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
+              completionHandler:^(BOOL finished) {
+                  if (weakSelf.restorePosition == target) weakSelf.restorePosition = 0;
+              }];
     }
     if (self.endObserver) [[NSNotificationCenter defaultCenter] removeObserver:self.endObserver];
     __weak typeof(self) weakSelf = self;
@@ -834,9 +852,12 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
 }
 
 - (void)speedTapped {
-    NSArray<NSNumber *> *speeds = @[@0.5, @0.75, @1.0, @1.25, @1.5, @2.0];
-    NSUInteger idx = [speeds indexOfObject:@(self.rate > 0 ? self.rate : 1.0)];
-    self.rate = speeds[idx == NSNotFound ? 2 : (idx + 1) % speeds.count].doubleValue;
+    NSArray<NSNumber *> *speeds = @[@0.5, @0.75, @1.0, @1.25, @1.5, @2.0, @3.0];
+    double current = self.rate > 0 ? self.rate : 1.0;
+    self.rate = speeds.firstObject.doubleValue;
+    for (NSNumber *speed in speeds) {
+        if (speed.doubleValue > current + 0.001) { self.rate = speed.doubleValue; break; }
+    }
     if (self.player.rate > 0) self.player.rate = (float)self.rate;
     [self updateSpeedButton];
     [self updateNowPlaying];
@@ -890,6 +911,9 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
                 [weakSelf updateNowPlaying];
                 [weakSelf updateMiniPlayer];
                 [weakSelf updateSleepButton];
+                weakSelf.queueLabel.text = [NSString stringWithFormat:@"%ld / %lu",
+                    (long)(weakSelf.orderPosition + 1),
+                    (unsigned long)weakSelf.queueFiles.count];
                 [weakSelf saveState];
             }];
         [[NSRunLoop mainRunLoop] addTimer:self.sleepTimer forMode:NSRunLoopCommonModes];
@@ -983,7 +1007,7 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
     [self.order removeObjectAtIndex:position];
     if (position < self.orderPosition) self.orderPosition--;
     self.queueLabel.text = [NSString stringWithFormat:@"%ld / %lu",
-        (long)(self.orderPosition + 1), (unsigned long)self.order.count];
+        (long)(self.orderPosition + 1), (unsigned long)self.queueFiles.count];
     [self saveState];
 }
 - (void)moveOrderPositionToNext:(NSInteger)position {
@@ -1013,6 +1037,7 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
         if (url && [[NSFileManager defaultManager] fileExistsAtPath:url.path]) return url;
         return fileURLProvider ? fileURLProvider(name) : url;
     };
+    if ([fileName isEqualToString:[self currentFile]]) return; // already playing
     NSMutableArray<NSString *> *queue = [self.queueFiles mutableCopy];
     NSUInteger existing = [queue indexOfObject:fileName];
     NSInteger queueIndex;
@@ -1092,6 +1117,8 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
 }
 
 
+@end
+
 @implementation YTMUUpNextViewController
 
 - (void)viewDidLoad {
@@ -1159,7 +1186,5 @@ static YTMUOfflinePlayerViewController *YTMUActiveOfflinePlayer = nil;
     next.backgroundColor = [UIColor systemBlueColor];
     return [UISwipeActionsConfiguration configurationWithActions:@[remove, next]];
 }
-
-@end
 
 @end

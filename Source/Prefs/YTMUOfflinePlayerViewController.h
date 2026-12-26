@@ -21,6 +21,7 @@
 @property (nonatomic) BOOL restoreShuffle;
 @property (nonatomic) NSInteger restoreRepeatMode;
 @property (nonatomic) double restoreRate;
+@property (nonatomic, copy) NSArray<NSString *> *restoreOrderFiles;
 // Insert a track right after the current one ("play next" from library).
 - (void)playNextFile:(NSString *)fileName
         infoProvider:(NSDictionary * (^)(NSString *fileName))infoProvider

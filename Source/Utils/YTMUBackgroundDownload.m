@@ -343,6 +343,12 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         // otherwise URLSessionDidFinishEvents never fires and the
         // system completion handler is never called.
         (void)[self backgroundSession];
+        if (self.queuePaused) {
+            [[self backgroundSession] getAllTasksWithCompletionHandler:^(NSArray<NSURLSessionTask *> *tasks) {
+                for (NSURLSessionTask *task in tasks) [task suspend];
+            }];
+            return;
+        }
         if (self.jobs.count == 0 || !YTMUEnabled()) return;
         [self processQueue];
     });
@@ -355,10 +361,20 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 // legacy path had the same property); a failed job reports OOPS.
 - (void)processQueue {
     if (self.queuePaused) return;
-    // Failed jobs stay visible for retry but never block the queue.
+    // One active job at a time: if a job is already preparing/
+    // downloading/muxing, a retry queued in front of it must wait.
     NSMutableDictionary *job = nil;
     for (NSMutableDictionary *candidate in self.jobs) {
-        if (![candidate[@"status"] isEqualToString:@"failed"]) { job = candidate; break; }
+        NSString *candidateStatus = candidate[@"status"];
+        if ([candidateStatus isEqualToString:@"preparing"] ||
+            [candidateStatus isEqualToString:@"downloading"] ||
+            [candidateStatus isEqualToString:@"ready"] ||
+            [candidateStatus isEqualToString:@"muxing"]) { job = candidate; break; }
+    }
+    if (!job) {
+        for (NSMutableDictionary *candidate in self.jobs) {
+            if (![candidate[@"status"] isEqualToString:@"failed"]) { job = candidate; break; }
+        }
     }
     if (!job || self.muxing) return;
     NSString *status = job[@"status"];
@@ -453,6 +469,11 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 [[UIApplication sharedApplication] endBackgroundTask:bgTask];
             }
             if (![self.jobs containsObject:job]) return; // cancelled meanwhile
+            if (self.queuePaused) {
+                job[@"status"] = @"pending";
+                [self saveQueue];
+                return;
+            }
             if (!segments && transportError &&
                 [job[@"prepareRetries"] integerValue] < 5) {
                 // Offline / transient: stay queued and retry with
@@ -467,13 +488,26 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             }
             if (!segments) {
                 // Not usable in background (encrypted/unparseable): hand
-                // back to the legacy in-process FFmpeg path.
+                // back to the legacy in-process FFmpeg path when there
+                // is one. A retry from the queue screen has no fallback
+                // (and usually an expired signed URL): keep it visible
+                // as failed instead of silently vanishing.
                 void (^fallback)(void) = self.fallbacks[job[@"id"]];
-                [self.jobs removeObject:job];
                 [self.fallbacks removeObjectForKey:job[@"id"]];
                 [self.owners removeObjectForKey:job[@"id"]];
-                [self saveQueue];
-                if (fallback) fallback();
+                if (fallback) {
+                    [self.jobs removeObject:job];
+                    [self saveQueue];
+                    fallback();
+                } else {
+                    job[@"status"] = @"failed";
+                    job[@"errorReason"] = @"expired";
+                    job[@"segments"] = @[];
+                    [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"]
+                        title:job[@"mediaName"] message:LOC(@"DOWNLOAD_ERROR_EXPIRED")];
+                    [self postNotificationForJob:job success:NO];
+                    [self saveQueue];
+                }
                 [self processQueue];
                 return;
             }
@@ -512,7 +546,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             [self.reconciling removeObject:job[@"id"]];
-            if (![self.jobs containsObject:job]) return;
+            if (![self.jobs containsObject:job] || self.queuePaused) return;
             for (NSUInteger i = 0; i < segments.count; i++) {
                 NSString *desc = [NSString stringWithFormat:@"%@|%@|%lu",
                                   YTMUEncodeJobID(job[@"id"]), job[@"generation"] ?: @"",
@@ -544,7 +578,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 #pragma mark - Remux
 
 - (void)muxJob:(NSMutableDictionary *)job {
-    if (self.muxing) return;
+    if (self.muxing || self.queuePaused) return;
     self.muxing = YES;
     job[@"status"] = @"muxing";
     [self saveQueue];
@@ -733,7 +767,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 - (void)retryJobWithID:(NSString *)jobID {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSMutableDictionary *job = [self jobWithID:jobID];
-        if (!job) return;
+        if (!job || ![job[@"status"] isEqualToString:@"failed"]) return;
         [[NSFileManager defaultManager] removeItemAtURL:[self partsURLForJob:job] error:nil];
         job[@"status"] = @"pending";
         job[@"segments"] = @[];
@@ -753,7 +787,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 #pragma mark - Banner / notifications
 
 - (void)updateBannerForJob:(NSDictionary *)job {
-    if (!job) return;
+    if (!job || ![self.jobs containsObject:job]) return;
     for (NSMutableDictionary *candidate in self.jobs) {
         if ([candidate[@"status"] isEqualToString:@"failed"]) continue;
         if (candidate != job) return;
@@ -874,6 +908,7 @@ didCompleteWithError:(NSError *)error {
         if (parts.count != 3) return;
         NSMutableDictionary *job = [self jobWithID:YTMUDecodeJobID(parts[0])];
         if (!job || ![job[@"generation"] isEqualToString:parts[1]]) return;
+        if ([job[@"status"] isEqualToString:@"failed"]) return; // sibling already failed it
         NSUInteger index = (NSUInteger)parts[2].integerValue;
         if ([[NSFileManager defaultManager] fileExistsAtPath:[self partURLForJob:job index:index].path]) return;
         NSString *retryKey = task.taskDescription;

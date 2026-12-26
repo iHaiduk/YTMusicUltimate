@@ -52,14 +52,15 @@
     // One-time onboarding: where settings live, how to download, and
     // what safe mode is, before the user has to discover them by
     // hitting the problems.
-    if (!YTMUBool(@"onboardingShown")) {
-        YTMUSetObject(@YES, @"onboardingShown");
+    if (!YTMUBool(@"onboardingShown") && !self.presentedViewController) {
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:LOC(@"ONBOARDING_TITLE")
             message:LOC(@"ONBOARDING_BODY")
             preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CLOSE")
-            style:UIAlertActionStyleDefault handler:nil]];
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                YTMUSetObject(@YES, @"onboardingShown");
+            }]];
         [self presentViewController:alert animated:YES completion:nil];
     }
 }
@@ -395,7 +396,7 @@
         @"hideFilterButton", @"hideHistoryButton", @"hideHomeTab", @"hideLibraryTab", @"hideSamplesTab",
         @"lastfmEnabled", @"lowContrast", @"noAds", @"noStickyHeaders", @"noTabBarLabels", @"offlineAutoplayNext",
         @"oledKeyboard", @"oledTheme", @"playbackRateButton", @"premiumWorkaround", @"seekButtons",
-        @"selectableLyrics", @"skipWarning", @"sleepTimerFade", @"sponsorBlock", @"volBar"]];
+        @"selectableLyrics", @"skipWarning", @"sleepTimerFade", @"sponsorBlock", @"volBar", @"onboardingShown"]];
     NSMutableDictionary *prefs = [NSMutableDictionary dictionary];
     id parsed = (json && json.length <= 65536)
         ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]

@@ -126,7 +126,11 @@ static UIButton *YTMUPill(UIView *parent, NSInteger tag, SEL action, id target) 
 %hook YTMNowPlayingViewController
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
-    if (!YTMUEnabled()) return;
+    if (!YTMUEnabled()) {
+        [self.view viewWithTag:0x59544D56].hidden = YES;
+        [self.view viewWithTag:0x59544D57].hidden = YES;
+        return;
+    }
     UIButton *speed = YTMUPill(self.view, 0x59544D56, @selector(ytmuSpeedTapped), self);
     UIButton *sleep = YTMUPill(self.view, 0x59544D57, @selector(ytmuSleepTapped), self);
     // (Re)install constraints once per appearance is harmless: they are
@@ -152,6 +156,8 @@ static UIButton *YTMUPill(UIView *parent, NSInteger tag, SEL action, id target) 
             selector:@selector(ytmuRefreshPills)
             name:YTMUPrefsChangedNotification object:nil];
     }
+    speed.hidden = NO;
+    sleep.hidden = NO;
     [self ytmuRefreshPills];
     [self.view bringSubviewToFront:speed];
     [self.view bringSubviewToFront:sleep];
@@ -167,6 +173,12 @@ static UIButton *YTMUPill(UIView *parent, NSInteger tag, SEL action, id target) 
     NSInteger minutes = YTMUInt(@"sleepTimerMinutes");
     if (minutes <= 0) {
         [sleep setTitle:[NSString stringWithFormat:@"🌙 %@", LOC(@"SLEEP_OFF")]
+               forState:UIControlStateNormal];
+    } else if (![sleep.currentTitle containsString:@":"]) {
+        // Leftover pref after relaunch: timer is not armed (SleepTimer
+        // semantics), show the chosen minutes instead of a blank pill.
+        [sleep setTitle:[NSString stringWithFormat:@"🌙 %@",
+                         [NSString stringWithFormat:LOC(@"MINUTES_SHORT"), (long)minutes]]
                forState:UIControlStateNormal];
     }
 }
@@ -186,11 +198,13 @@ static UIButton *YTMUPill(UIView *parent, NSInteger tag, SEL action, id target) 
 
 %new
 - (void)ytmuSpeedTapped {
-    NSArray<NSNumber *> *speeds = @[@0.5, @0.75, @1.0, @1.25, @1.5, @2.0];
+    NSArray<NSNumber *> *speeds = @[@0.5, @0.75, @1.0, @1.25, @1.5, @2.0, @3.0];
     double current = YTMUDouble(@"playbackSpeed");
     if (current == 0) current = 1.0;
-    NSUInteger idx = [speeds indexOfObject:@(current)];
-    double next = speeds[idx == NSNotFound ? 2 : (idx + 1) % speeds.count].doubleValue;
+    double next = speeds.firstObject.doubleValue;
+    for (NSNumber *speed in speeds) {
+        if (speed.doubleValue > current + 0.001) { next = speed.doubleValue; break; }
+    }
     // 1.0 is stored as 0 = "don't touch" (stock button keeps control).
     YTMUSetObject(next == 1.0 ? @0 : @(next), @"playbackSpeed");
     [self ytmuRefreshPills];
