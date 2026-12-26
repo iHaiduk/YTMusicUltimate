@@ -1038,6 +1038,9 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
         }
         return [NSString stringWithFormat:@"%@ · %@", LOC(@"STATUS_FAILED"), detail];
     }
+    if ([job[@"errorReason"] isEqualToString:@"template"]) {
+        return LOC(@"DOWNLOAD_ERROR_TEMPLATE");
+    }
     if ([[YTMUBackgroundDownloadManager sharedManager] isQueuePaused]) return LOC(@"QUEUE_PAUSED");
     if ([status isEqualToString:@"pending"]) return LOC(@"STATUS_WAITING");
     NSInteger percent = (NSInteger)llround([job[@"progress"] doubleValue] * 100);

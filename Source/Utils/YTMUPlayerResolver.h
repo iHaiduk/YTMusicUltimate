@@ -12,12 +12,20 @@
 // goes through YTPlayerService, which signs and sends it like a
 // normal playback. Adapted from the same mechanism in the user's
 // YouMod fork (PlayerResolver.x).
+// Posted (main queue) when a template request or an InnerTube context
+// is captured for the first time: a queue waiting on it can proceed.
+extern NSString *const YTMUPlayerTemplateReadyNotification;
+
 @interface YTMUPlayerResolver : NSObject
 
-// YES when a template request and the player service are available,
-// i.e. something has played at least once (or a template was restored
-// and the service class exists).
+// YES when a template request (or a captured InnerTube context to
+// build one from) and the player service are available.
 + (BOOL)templateReady;
+
+// YES for the "no template captured yet" resolve error: the caller
+// should wait for YTMUPlayerTemplateReadyNotification (or one track
+// playing) instead of failing the job or trying other clients.
++ (BOOL)isTemplateMissingError:(NSError *)error;
 
 // Completion on the main queue with the raw player response object
 // (YTPlayerResponse / YTIPlayerResponse shape) or an error whose

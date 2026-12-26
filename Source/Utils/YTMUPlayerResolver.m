@@ -2,6 +2,9 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+NSString *const YTMUPlayerTemplateReadyNotification =
+    @"YTMUPlayerTemplateReady";
+
 #pragma mark - Logging
 
 static NSMutableArray<NSString *> *gLogLines;
@@ -101,14 +104,32 @@ static id YTMUCopyObject(id object) {
 
 // The proto player request inside whatever the service was handed
 // (makePlaybackRequest wraps it in a YTPlaybackRequest).
-static id YTMUProtoRequest(id request) {
-    if (request == nil) return nil;
+static id YTMUProtoRequestDepth(id request, NSUInteger depth) {
+    if (request == nil || depth > 3) return nil;
     if ([NSStringFromClass([request class]) isEqualToString:@"YTIPlayerRequest"]) {
         return request;
     }
-    id inner = YTMUGetValue(request, @[@"protoRequest", @"playerRequest", @"request"]);
-    if (inner != nil && inner != request) return YTMUProtoRequest(inner);
-    return YTMUGetValue(request, @[@"videoId"]) != nil ? request : nil;
+    id inner = YTMUGetValue(request, @[@"protoRequest", @"playerRequest",
+        @"request", @"playbackRequest", @"innerRequest", @"wrappedRequest",
+        @"playerRequestProto", @"proto"]);
+    if (inner != nil && inner != request) {
+        id proto = YTMUProtoRequestDepth(inner, depth + 1);
+        if (proto != nil) return proto;
+    }
+    if (YTMUGetValue(request, @[@"videoId"]) != nil) return request;
+    // A wrapper whose shape we do not know yet: keep it only if it
+    // carries both a context and a settable videoId, so it can never
+    // poison resolve/persistence as an unusable template.
+    if ([NSStringFromClass([request class]) containsString:@"PlayerRequest"] &&
+        YTMUGetValue(request, @[@"context"]) != nil &&
+        [request respondsToSelector:NSSelectorFromString(@"setVideoId:")]) {
+        return request;
+    }
+    return nil;
+}
+
+static id YTMUProtoRequest(id request) {
+    return YTMUProtoRequestDepth(request, 0);
 }
 
 static NSString *YTMURequestVideoID(id request) {
@@ -130,6 +151,7 @@ static NSString *YTMUResponseVideoID(id response) {
 
 static IMP gOrigMakePlayerRequest, gOrigMakePlaybackRequest, gOrigMakePrefetch;
 static IMP gOrigFactory, gOrigFactoryExtended, gOrigServiceInit;
+static IMP gOrigContextShort, gOrigContextMedium, gOrigContextLong;
 
 // All guarded by @synchronized (YTMUPlayerResolver.class).
 static id gLastService;
@@ -137,6 +159,9 @@ static id gLastRequest;                       // proto request template
 static NSMutableSet<NSString *> *gResolvingIDs; // our own requests, never templates
 static NSMutableDictionary<NSString *, NSArray *> *gResponses; // id -> @[response, date]
 static NSMutableArray<NSString *> *gResponseOrder;
+static id gLastContext; // InnerTube context: builds a request pre-playback
+static NSMutableDictionary<NSString *, NSNumber *> *gCaptureCounts;
+static BOOL gTemplateAnnounced;
 
 static void YTMUEnsureState(void) {
     static dispatch_once_t once;
@@ -144,6 +169,21 @@ static void YTMUEnsureState(void) {
         gResolvingIDs = [NSMutableSet set];
         gResponses = [NSMutableDictionary dictionary];
         gResponseOrder = [NSMutableArray array];
+        gCaptureCounts = [NSMutableDictionary dictionary];
+    });
+}
+
+// First template/context capture wakes a queue waiting on it.
+static void YTMUAnnounceTemplateReady(void) {
+    @synchronized (YTMUPlayerResolver.class) {
+        if (gTemplateAnnounced) return;
+        if (gLastRequest == nil && gLastContext == nil) return;
+        gTemplateAnnounced = YES;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:YTMUPlayerTemplateReadyNotification
+                          object:nil];
     });
 }
 
@@ -190,6 +230,7 @@ static void YTMURestoreRequest(void) {
         if (gLastRequest == nil) gLastRequest = restored;
     }
     YTMULog(@"restored player request bytes=%lu", (unsigned long)encoded.length);
+    YTMUAnnounceTemplateReady();
 }
 
 #pragma mark - Capture
@@ -200,13 +241,17 @@ static void YTMUCaptureService(id receiver, id request, NSString *source) {
     NSString *videoID = YTMURequestVideoID(request);
     BOOL stored = NO;
     @synchronized (YTMUPlayerResolver.class) {
+        gCaptureCounts[source] = @(gCaptureCounts[source].integerValue + 1);
         if (receiver) gLastService = receiver;
         if (proto != nil && !(videoID.length && [gResolvingIDs containsObject:videoID])) {
             gLastRequest = YTMUCopyObject(proto);
             stored = YES;
         }
     }
-    if (stored) YTMUPersistRequest(proto);
+    if (stored) {
+        YTMUPersistRequest(proto);
+        YTMUAnnounceTemplateReady();
+    }
     static NSUInteger logged;
     if (logged++ < 12) {
         YTMULog(@"capture via %@ video=%@ service=%d class=%@ proto=%d",
@@ -222,12 +267,17 @@ static void YTMUCaptureFactory(id request) {
     NSString *videoID = YTMURequestVideoID(request);
     BOOL stored = NO;
     @synchronized (YTMUPlayerResolver.class) {
+        gCaptureCounts[@"factory"] =
+            @(gCaptureCounts[@"factory"].integerValue + 1);
         if (!(videoID.length && [gResolvingIDs containsObject:videoID])) {
             gLastRequest = YTMUCopyObject(proto);
             stored = YES;
         }
     }
-    if (stored) YTMUPersistRequest(proto);
+    if (stored) {
+        YTMUPersistRequest(proto);
+        YTMUAnnounceTemplateReady();
+    }
 }
 
 static void YTMUCacheResponse(id response) {
@@ -310,7 +360,65 @@ static id YTMUPlayerServiceInit(id receiver, SEL selector) {
         @synchronized (YTMUPlayerResolver.class) {
             if (gLastService == nil) gLastService = result;
         }
+        YTMUAnnounceTemplateReady();
     }
+    return result;
+}
+
+static void YTMUCaptureContext(id context) {
+    if (context == nil) return;
+    YTMUEnsureState();
+    BOOL first = NO;
+    @synchronized (YTMUPlayerResolver.class) {
+        first = gLastContext == nil;
+        gLastContext = context;
+        if (first) gCaptureCounts[@"context"] = @1;
+    }
+    if (first) YTMULog(@"capture via context class=%@",
+                       NSStringFromClass([context class]));
+    YTMUAnnounceTemplateReady();
+}
+
+static id YTMUContextShort(id receiver, SEL selector, id pageID,
+                           BOOL incognito, int criticality, id tracking,
+                           BOOL sendIdentifier, long long serviceType) {
+    id result = gOrigContextShort
+        ? ((id (*)(id, SEL, id, BOOL, int, id, BOOL, long long))
+           gOrigContextShort)(receiver, selector, pageID, incognito,
+                              criticality, tracking, sendIdentifier,
+                              serviceType)
+        : nil;
+    YTMUCaptureContext(result);
+    return result;
+}
+
+static id YTMUContextMedium(id receiver, SEL selector, id pageID,
+                            BOOL incognito, int criticality, id tracking,
+                            BOOL sendIdentifier, id nonce, id jars,
+                            id attestation, long long serviceType) {
+    id result = gOrigContextMedium
+        ? ((id (*)(id, SEL, id, BOOL, int, id, BOOL, id, id, id, long long))
+           gOrigContextMedium)(receiver, selector, pageID, incognito,
+                               criticality, tracking, sendIdentifier, nonce,
+                               jars, attestation, serviceType)
+        : nil;
+    YTMUCaptureContext(result);
+    return result;
+}
+
+static id YTMUContextLong(id receiver, SEL selector, id pageID,
+                          BOOL incognito, int criticality, id tracking,
+                          BOOL sendIdentifier, id nonce, id jars,
+                          id attestation, id reauth, long long serviceType,
+                          BOOL isPrefetch) {
+    id result = gOrigContextLong
+        ? ((id (*)(id, SEL, id, BOOL, int, id, BOOL, id, id, id, id,
+                   long long, BOOL))gOrigContextLong)(
+              receiver, selector, pageID, incognito, criticality, tracking,
+              sendIdentifier, nonce, jars, attestation, reauth, serviceType,
+              isPrefetch)
+        : nil;
+    YTMUCaptureContext(result);
     return result;
 }
 
@@ -337,14 +445,33 @@ static void YTMUInstallPlayerHooks(void) {
     BOOL extended = YTMUInstallHook(@"YTPlayerRequestFactoryImpl",
         @"requestForPlayerWithPlayerRequest:URLRequestProperties:enablePlayerResponseCacheKeyRelaxation:playerResponseCacheToken:skipInnertubeCacheLookup:",
         (IMP)YTMUFactoryRequestExtended, &gOrigFactoryExtended);
-    if (init && service && playback && prefetch && factory && extended) {
+    // InnerTube context factory (same capture as YouMod): any browse /
+    // search request yields a context, from which a player request can
+    // be built before anything has played in this install.
+    BOOL contextShort = YTMUInstallHook(
+        @"YTAccountScopedInnerTubeContextFactoryImpl",
+        @"contextWithPageID:isIncognitoActive:criticality:clickTrackingInfo:sendDeviceIdentifier:serviceType:",
+        (IMP)YTMUContextShort, &gOrigContextShort);
+    BOOL contextMedium = YTMUInstallHook(
+        @"YTAccountScopedInnerTubeContextFactoryImpl",
+        @"contextWithPageID:isIncognitoActive:criticality:clickTrackingInfo:sendDeviceIdentifier:clientScreenNonce:consistencyTokenJars:attestationResponseData:serviceType:",
+        (IMP)YTMUContextMedium, &gOrigContextMedium);
+    BOOL contextLong = YTMUInstallHook(
+        @"YTAccountScopedInnerTubeContextFactoryImpl",
+        @"contextWithPageID:isIncognitoActive:criticality:clickTrackingInfo:sendDeviceIdentifier:clientScreenNonce:consistencyTokenJars:attestationResponseData:reauthProofToken:serviceType:isPrefetch:",
+        (IMP)YTMUContextLong, &gOrigContextLong);
+    BOOL context = contextShort || contextMedium || contextLong;
+    if (init && service && playback && prefetch && factory && extended &&
+        context) {
         YTMULog(@"player path hooked");
+        YTMUAnnounceTemplateReady();
         return;
     }
     if (++gHookAttempts >= 30) {
         YTMULog(@"player path unavailable init=%d service=%d playback=%d "
-                @"prefetch=%d factory=%d extended=%d",
-                init, service, playback, prefetch, factory, extended);
+                @"prefetch=%d factory=%d extended=%d context=%d/%d/%d",
+                init, service, playback, prefetch, factory, extended,
+                contextShort, contextMedium, contextLong);
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
@@ -395,10 +522,11 @@ static id YTMUServiceForResolve(void) {
 @implementation YTMUPlayerResolver
 
 + (void)load {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        YTMUInstallPlayerHooks();
-        YTMURestoreRequest();
-    });
+    // Synchronous, like YouMod's %ctor: dispatching to the main queue
+    // let the app's first playback/context requests slip past before
+    // the hooks existed, so no template was ever captured.
+    YTMUInstallPlayerHooks();
+    dispatch_async(dispatch_get_main_queue(), ^{ YTMURestoreRequest(); });
 }
 
 + (NSString *)recentLog {
@@ -420,11 +548,16 @@ static id YTMUServiceForResolve(void) {
 + (BOOL)templateReady {
     YTMURestoreRequest();
     @synchronized (YTMUPlayerResolver.class) {
-        if (gLastRequest == nil) return NO;
+        if (gLastRequest == nil && gLastContext == nil) return NO;
         if (gLastService != nil) return YES;
     }
     return NSClassFromString(@"YTPlayerService") != Nil &&
            gOrigMakePlayerRequest != NULL;
+}
+
++ (BOOL)isTemplateMissingError:(NSError *)error {
+    return [error.domain isEqualToString:@"YTMUPlayerResolve"] &&
+           error.code == 1002;
 }
 
 + (void)resolveVideoID:(NSString *)videoID
@@ -459,12 +592,35 @@ static id YTMUServiceForResolve(void) {
         done(cached, nil);
         return;
     }
+    if (source == nil) {
+        // No playback captured yet: build the request from a captured
+        // InnerTube context (browse/search already produced one when
+        // the user opened the playlist), like YouMod does.
+        id context;
+        @synchronized (YTMUPlayerResolver.class) { context = gLastContext; }
+        id built = context ? [NSClassFromString(@"YTIPlayerRequest") new] : nil;
+        if (built && YTMUSetValue(built, @"context", YTMUCopyObject(context))) {
+            source = built;
+            YTMULog(@"built player request from captured context");
+        }
+    }
     if (service == nil) service = YTMUServiceForResolve();
     if (service == nil || source == nil || gOrigMakePlayerRequest == NULL) {
-        done(nil, YTMUResolveError(2, [NSString stringWithFormat:
-            @"resolve: no player template (service=%d request=%d hooked=%d), "
-            @"play any track once", service != nil, source != nil,
-            gOrigMakePlayerRequest != NULL]));
+        NSDictionary *counts;
+        @synchronized (YTMUPlayerResolver.class) {
+            counts = [gCaptureCounts copy];
+        }
+        YTMULog(@"no player template service=%d request=%d hooked=%d caps=%@",
+                service != nil, source != nil,
+                gOrigMakePlayerRequest != NULL, counts);
+        // Re-arm the announcement: readiness is a conjunction
+        // (template/context + service + hook), so a later capture of
+        // the missing piece must wake the waiting queue again.
+        @synchronized (YTMUPlayerResolver.class) {
+            gTemplateAnnounced = NO;
+        }
+        done(nil, YTMUResolveError(1002,
+            @"Play any track for a second, then retry"));
         return;
     }
     id request = YTMURetargetedRequest(source, videoID);

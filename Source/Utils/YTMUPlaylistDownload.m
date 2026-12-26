@@ -560,6 +560,13 @@ static NSString *YTMUProbeString(id object, NSArray<NSString *> *keys) {
                                 completion:completion];
             return;
         }
+        if ([YTMUPlayerResolver isTemplateMissingError:error]) {
+            // No template yet: an unauthenticated attempt only feeds
+            // the bot check and fails the whole batch track by track.
+            // Surface the wait state; the queue resumes on capture.
+            completion(nil, @{}, error);
+            return;
+        }
         [self resolveViaInnerTubeVideoID:videoID
                               appError:error.localizedDescription
                             completion:completion];

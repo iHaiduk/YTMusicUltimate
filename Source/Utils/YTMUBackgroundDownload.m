@@ -69,6 +69,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 @property (nonatomic) BOOL muxing;
 @property (nonatomic, strong) NSMutableSet<NSString *> *preparing;
 @property (nonatomic) BOOL queuePaused;
+@property (nonatomic, strong) NSMutableSet<NSString *> *templateBannerShown;
 - (void)updateBannerForJob:(NSDictionary *)job;
 - (void)postJobFinished:(NSDictionary *)job result:(NSString *)result;
 - (BOOL)isBatchJob:(NSDictionary *)job;
@@ -112,6 +113,10 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         _owners = [NSMutableDictionary dictionary];
         _reconciling = [NSMutableSet set];
         _queuePaused = [[NSUserDefaults standardUserDefaults] boolForKey:@"YTMUDownloadQueuePaused"];
+        _templateBannerShown = [NSMutableSet set];
+        [[NSNotificationCenter defaultCenter]
+            addObserver:self selector:@selector(playerTemplateReady)
+                   name:YTMUPlayerTemplateReadyNotification object:nil];
         [self loadQueue];
     }
     return self;
@@ -463,6 +468,27 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 
 #pragma mark - Queue processing
 
+- (void)playerTemplateReady {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL cleared = NO;
+        for (NSMutableDictionary *job in self.jobs) {
+            if ([job[@"waitingTemplate"] boolValue]) {
+                [job removeObjectForKey:@"waitingTemplate"];
+                [job removeObjectForKey:@"errorReason"];
+                [job removeObjectForKey:@"errorDetail"];
+                job[@"resolveRetries"] = @0;
+                job[@"resolveAttempts"] = @0;
+                cleared = YES;
+            }
+        }
+        if (cleared) {
+            NSLog(@"[YTMU] download: player template captured, queue resumed");
+            [self saveQueue];
+        }
+        [self processQueue];
+    });
+}
+
 - (void)resumePendingJobs {
     dispatch_async(dispatch_get_main_queue(), ^{
         // Always (re)create the session, even with an empty queue:
@@ -498,8 +524,19 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             [candidateStatus isEqualToString:@"muxing"]) { job = candidate; break; }
     }
     if (!job) {
+        BOOL templateReady = [YTMUPlayerResolver templateReady];
         for (NSMutableDictionary *candidate in self.jobs) {
-            if (![candidate[@"status"] isEqualToString:@"failed"]) { job = candidate; break; }
+            if ([candidate[@"status"] isEqualToString:@"failed"]) continue;
+            if ([candidate[@"waitingTemplate"] boolValue]) {
+                if (!templateReady) continue; // batch waits, others proceed
+                [candidate removeObjectForKey:@"waitingTemplate"];
+                [candidate removeObjectForKey:@"errorReason"];
+                [candidate removeObjectForKey:@"errorDetail"];
+                candidate[@"resolveRetries"] = @0;
+                candidate[@"resolveAttempts"] = @0;
+            }
+            job = candidate;
+            break;
         }
     }
     if (!job || self.muxing) return;
@@ -610,6 +647,31 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             if (self.queuePaused) {
                 job[@"status"] = @"pending";
                 [self saveQueue];
+                return;
+            }
+            if ([YTMUPlayerResolver isTemplateMissingError:error]) {
+                // Nothing captured yet (fresh install, straight to a
+                // playlist): do not fail the batch track by track.
+                // The job waits; capture on first playback (or any
+                // InnerTube context) resumes the queue by itself.
+                job[@"status"] = @"pending";
+                job[@"waitingTemplate"] = @YES;
+                job[@"errorReason"] = @"template";
+                [job removeObjectForKey:@"errorDetail"];
+                job[@"resolveRetries"] = @0;
+                [self saveQueue];
+                NSString *bannerKey = [self isBatchJob:job]
+                    ? job[@"batchID"] : job[@"id"];
+                if (![self.templateBannerShown containsObject:bannerKey]) {
+                    [self.templateBannerShown addObject:bannerKey];
+                    [[YTMUDownloadBanner sharedBanner]
+                        showErrorForJobID:bannerKey
+                                    title:[self isBatchJob:job]
+                                        ? job[@"batchTitle"]
+                                        : job[@"mediaName"]
+                                  message:LOC(@"DOWNLOAD_ERROR_TEMPLATE")];
+                }
+                [self processQueue];
                 return;
             }
             // No rotation: cycling a failing track behind the batch
@@ -1105,6 +1167,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         [job removeObjectForKey:@"freshPlaylistURL"];
         [job removeObjectForKey:@"errorReason"];
         [job removeObjectForKey:@"errorDetail"];
+        [job removeObjectForKey:@"waitingTemplate"];
         [job removeObjectForKey:@"retryAfter"];
         if ([self isBatchJob:job]) {
             [[NSNotificationCenter defaultCenter]
@@ -1126,6 +1189,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 
 - (void)updateBannerForJob:(NSDictionary *)job {
     if (!job || ![self.jobs containsObject:(id)job]) return;
+    if ([job[@"waitingTemplate"] boolValue]) return;
     for (NSMutableDictionary *candidate in self.jobs) {
         if ([candidate[@"status"] isEqualToString:@"failed"]) continue;
         if (candidate != job) return;

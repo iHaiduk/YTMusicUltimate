@@ -166,6 +166,7 @@
 "DOWNLOAD_ERROR_EXPIRED" = "Download link expired. Retry";
 "DOWNLOAD_ERROR_MUX" = "Could not save the file. Retry";
 "DOWNLOAD_ERROR_SPACE" = "Not enough free space";
+"DOWNLOAD_ERROR_TEMPLATE" = "Play any track for a second — the download will continue by itself";
 "ALBUMS" = "Albums";
 "UNKNOWN_ALBUM" = "Unknown album";
 "PLAY_ALL" = "Play all";
