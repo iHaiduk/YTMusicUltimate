@@ -39,12 +39,12 @@ static NSString *YTMUSBHashPrefix(NSString *videoID) {
 - (void)playbackController:(id)arg1 didActivateVideo:(id)arg2 withPlaybackData:(id)arg3 {
     %orig;
 
+    self.sponsorBlockValues = [NSMutableDictionary dictionary];
+
     if (!YTMUEnabled() || !ytmuBool(@"sponsorBlock")) return;
 
     NSString *videoID = self.currentVideoID;
     if (![videoID isKindOfClass:[NSString class]] || videoID.length == 0) return;
-
-    self.sponsorBlockValues = [NSMutableDictionary dictionary];
 
     NSString *categories = [NSString stringWithFormat:@"%%5B%%22%@%%22%%5D",
         [YTMUSBCategories() componentsJoinedByString:@"%22%2C%22"]];
@@ -53,9 +53,12 @@ static NSString *YTMUSBHashPrefix(NSString *videoID) {
             YTMUSBHashPrefix(videoID), categories]]];
 
     [[[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        // Ignore stale responses: the track may have changed (or the
-        // values dict been reset for a new track) while in flight.
-        if (error || !data || ![videoID isEqual:self.currentVideoID]) return;
+        if (error || !data) return;
+        // Hop to main: sponsorBlockValues is read/mutated by skipSegment
+        // there, and the stale check must be atomic with the write
+        // relative to track changes.
+        dispatch_async(dispatch_get_main_queue(), ^{
+        if (![videoID isEqual:self.currentVideoID]) return;
 
         // Prefix response: [{videoID, segments: [{UUID, category, segment, ...}]}].
         // A miss returns 404 with a plain-text body, so validate every level.
@@ -84,6 +87,7 @@ static NSString *YTMUSBHashPrefix(NSString *videoID) {
 
         [self.sponsorBlockValues setObject:videoSegments forKey:videoID];
         [self.sponsorBlockValues setObject:segments forKey:@"segments"];
+        });
     }] resume];
 }
 
@@ -116,14 +120,16 @@ static NSString *YTMUSBHashPrefix(NSString *videoID) {
             NSString *uuid = [jsonDictionary objectForKey:@"UUID"];
             NSArray *segment = [jsonDictionary objectForKey:@"segment"];
             if (![uuid isKindOfClass:[NSString class]]
-                || ![segment isKindOfClass:[NSArray class]] || segment.count < 2) continue;
+                || ![segment isKindOfClass:[NSArray class]] || segment.count < 2
+                || ![segment[0] isKindOfClass:[NSNumber class]]
+                || ![segment[1] isKindOfClass:[NSNumber class]]) continue;
 
             NSNumber *segmentSkipValue = [segmentSkipValues objectForKey:uuid];
 
             if (segmentSkipValue && [segmentSkipValue isEqual:@(1)]
                 && [categories containsObject:[jsonDictionary objectForKey:@"category"]]
-                && self.currentVideoMediaTime >= [[jsonDictionary objectForKey:@"segment"][0] floatValue]
-                && self.currentVideoMediaTime <= ([[jsonDictionary objectForKey:@"segment"][1] floatValue] - 1)) {
+                && self.currentVideoMediaTime >= [segment[0] floatValue]
+                && self.currentVideoMediaTime <= ([segment[1] floatValue] - 1)) {
 
                 [segmentSkipValues setObject:@(0) forKey:uuid];
                 [self.sponsorBlockValues setObject:segmentSkipValues forKey:@"segments"];
@@ -131,19 +137,19 @@ static NSString *YTMUSBHashPrefix(NSString *videoID) {
                 GOOHUDMessageAction *unskipAction = [[%c(GOOHUDMessageAction) alloc] init];
                 unskipAction.title = LOC(@"UNSKIP");
                 [unskipAction setHandler:^ {
-                    [self seekToTime:[[jsonDictionary objectForKey:@"segment"][0] floatValue]];
+                    [self seekToTime:[segment[0] floatValue]];
                 }];
                 
                 GOOHUDMessageAction *skipAction = [[%c(GOOHUDMessageAction) alloc] init];
                 skipAction.title = LOC(@"SKIP");
                 [skipAction setHandler:^ {
-                    [self seekToTime:[[jsonDictionary objectForKey:@"segment"][1] floatValue]];
+                    [self seekToTime:[segment[1] floatValue]];
 
                     [[%c(YTMToastController) alloc] showMessage:LOC(@"SEGMENT_SKIPPED") HUDMessageAction:unskipAction infoType:0 duration:ytmuInt(@"sbDuration")];
                 }];
 
                 if (ytmuInt(@"sbSkipMode") == 0) {
-                    [self seekToTime:[[jsonDictionary objectForKey:@"segment"][1] floatValue]];
+                    [self seekToTime:[segment[1] floatValue]];
 
                     [[%c(YTMToastController) alloc] showMessage:LOC(@"SEGMENT_SKIPPED") HUDMessageAction:unskipAction infoType:0 duration:ytmuInt(@"sbDuration")];
                 }
@@ -151,6 +157,7 @@ static NSString *YTMUSBHashPrefix(NSString *videoID) {
                 else {
                     [[%c(YTMToastController) alloc] showMessage:LOC(@"FOUND_SEGMENT") HUDMessageAction:skipAction infoType:0 duration:ytmuInt(@"sbDuration")];
                 }
+                break; // one segment per tick: overlapping segments must not seek twice
             }
         }
     }
