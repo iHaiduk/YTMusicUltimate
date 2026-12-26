@@ -320,8 +320,32 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     search.delegate = self;
     search.searchBarStyle = UISearchBarStyleMinimal;
     search.tintColor = [UIColor whiteColor];
+    search.barTintColor = [UIColor clearColor];
+    search.backgroundImage = [[UIImage alloc] init];
+    // Minimal style on the app's black background rendered black-on-black:
+    // the row occupied its height but was invisible. Style the field
+    // explicitly so search is seen, not just present.
+    UITextField *searchField = search.searchTextField;
+    searchField.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.14];
+    searchField.textColor = [UIColor whiteColor];
+    searchField.tintColor = [UIColor whiteColor];
+    searchField.layer.cornerRadius = 10;
+    searchField.clipsToBounds = YES;
+    searchField.attributedPlaceholder = [[NSAttributedString alloc]
+        initWithString:LOC(@"SEARCH_DOWNLOADS")
+            attributes:@{NSForegroundColorAttributeName:
+                             [[UIColor whiteColor] colorWithAlphaComponent:0.6]}];
+    UIImageView *searchIcon = (UIImageView *)searchField.leftView;
+    searchIcon.tintColor = [[UIColor whiteColor] colorWithAlphaComponent:0.7];
     search.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:search];
+
+    // Sorting lived only inside the "…" menu; a visible button next to
+    // search is what the user expects to see in the header.
+    UIButton *sort = [self headerButton:@"" icon:@"arrow.up.arrow.down"
+                                 action:@selector(sortTapped:)];
+    sort.accessibilityLabel = LOC(@"SORT_BY");
+    [header addSubview:sort];
 
     UIButton *playAll = [self headerButton:LOC(@"PLAY_ALL") icon:@"play.fill" action:@selector(playAllTapped)];
     UIButton *shuffleAll = [self headerButton:LOC(@"SHUFFLE_ALL") icon:@"shuffle" action:@selector(shuffleAllTapped)];
@@ -340,8 +364,12 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     [NSLayoutConstraint activateConstraints:@[
         [search.topAnchor constraintEqualToAnchor:header.topAnchor constant:4],
         [search.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:8],
-        [search.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-8],
+        [search.trailingAnchor constraintEqualToAnchor:sort.leadingAnchor constant:-8],
         [search.heightAnchor constraintEqualToConstant:44],
+        [sort.centerYAnchor constraintEqualToAnchor:search.centerYAnchor],
+        [sort.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16],
+        [sort.widthAnchor constraintEqualToConstant:44],
+        [sort.heightAnchor constraintEqualToConstant:36],
         [playAll.topAnchor constraintEqualToAnchor:search.bottomAnchor constant:6],
         [playAll.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
         [playAll.heightAnchor constraintEqualToConstant:32],
@@ -385,6 +413,29 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 }
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
     [searchBar resignFirstResponder];
+}
+
+- (void)sortTapped:(UIButton *)sender {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:LOC(@"SORT_BY") message:nil
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    NSArray<NSString *> *sortTitles = @[LOC(@"SORT_RECENT"), LOC(@"SORT_TITLE"), LOC(@"SORT_ARTIST")];
+    for (NSInteger mode = 0; mode < 3; mode++) {
+        NSString *mark = [self sortMode] == mode ? @"✓ " : @"";
+        [sheet addAction:[UIAlertAction
+            actionWithTitle:[NSString stringWithFormat:@"%@%@", mark, sortTitles[mode]]
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                YTMUSetObject(@(mode), @"librarySort");
+                [weakSelf refreshAudioFiles];
+                [weakSelf.tableView reloadData];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = sender;
+    sheet.popoverPresentationController.sourceRect = sender.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)menuTapped:(UIButton *)sender {
