@@ -1,5 +1,16 @@
 #import "FFMpegDownloader.h"
 
+// Download queue: MobileFFmpeg execution is global, so jobs run strictly
+// one at a time. Each job is @{@"downloader": FFMpegDownloader, @"url": …};
+// the array retains queued downloaders until their turn. Main thread only.
+static NSMutableArray<NSDictionary *> *YTMUDownloadQueue;
+static BOOL YTMUDownloadBusy;
+
+@interface FFMpegDownloader ()
+- (void)runDownload:(NSString *)audioURL;
+- (void)finishDownload;
+@end
+
 @implementation FFMpegDownloader {
 
     Statistics *statistics;
@@ -14,15 +25,51 @@
 }
 
 - (void)downloadAudio:(NSString *)audioURL {
+    if (audioURL.length == 0) return;
+    if (!YTMUDownloadQueue) YTMUDownloadQueue = [NSMutableArray array];
+    // Re-tapping the same track must not queue it twice.
+    for (NSDictionary *job in YTMUDownloadQueue) {
+        FFMpegDownloader *queued = job[@"downloader"];
+        if ((self.tempName.length > 0 && [queued.tempName isEqualToString:self.tempName]) ||
+            (self.mediaName.length > 0 && [queued.mediaName isEqualToString:self.mediaName])) return;
+    }
+    [YTMUDownloadQueue addObject:@{@"downloader": self, @"url": audioURL}];
+    if (YTMUDownloadBusy) {
+        // No second HUD: the running job's HUD shows how many are in line.
+        FFMpegDownloader *running = YTMUDownloadQueue.firstObject[@"downloader"];
+        running.hud.label.text = [NSString stringWithFormat:@"%@ (%lu)", LOC(@"DOWNLOADING"), (unsigned long)YTMUDownloadQueue.count];
+        return;
+    }
+    YTMUDownloadBusy = YES;
+    [self runDownload:audioURL];
+}
+
+// Called on the main thread exactly once per finished/cancelled/failed job.
+- (void)finishDownload {
+    if (YTMUDownloadQueue.firstObject[@"downloader"] != self) return;
+    [YTMUDownloadQueue removeObjectAtIndex:0];
+    NSDictionary *next = YTMUDownloadQueue.firstObject;
+    if (next) {
+        [next[@"downloader"] runDownload:next[@"url"]];
+    } else {
+        YTMUDownloadBusy = NO;
+    }
+}
+
+- (void)runDownload:(NSString *)audioURL {
     statistics = nil;
     [MobileFFmpegConfig resetStatistics];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self setActive];
     });
 
-    self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
+    if (!self.hud) self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
     self.hud.mode = MBProgressHUDModeAnnularDeterminate;
-    self.hud.label.text = LOC(@"DOWNLOADING");
+    self.hud.progress = 0;
+    self.hud.detailsLabel.text = nil;
+    self.hud.label.text = YTMUDownloadQueue.count > 1
+        ? [NSString stringWithFormat:@"%@ (%lu)", LOC(@"DOWNLOADING"), (unsigned long)YTMUDownloadQueue.count]
+        : LOC(@"DOWNLOADING");
 
     NSURL *documentsURL = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
     NSURL *destinationURL = [documentsURL URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.m4a", self.tempName]];
@@ -37,6 +84,7 @@
         dispatch_async(dispatch_get_main_queue(), ^{
             if (returnCode == RETURN_CODE_SUCCESS) {
                 [self.hud hideAnimated:YES];
+                [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
                 BOOL isMoved = [[NSFileManager defaultManager] moveItemAtURL:destinationURL toURL:outputURL error:nil];
 
                 if (isMoved) {
@@ -50,7 +98,7 @@
                     checkmarkImageView.contentMode = UIViewContentModeScaleAspectFit;
                     self.hud.customView = checkmarkImageView;
 
-                    [self.hud hideAnimated:YES afterDelay:3.0];
+                    [self.hud hideAnimated:YES afterDelay:YTMUDownloadQueue.count > 1 ? 1.0 : 3.0];
                 }
             } else if (returnCode == RETURN_CODE_CANCEL) {
                 [self.hud hideAnimated:YES];
@@ -72,6 +120,7 @@
 
                 [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
             }
+            [self finishDownload];
         });
     });
 }
@@ -102,7 +151,10 @@
             self.hud.progress = percentage;
             self.hud.detailsLabel.text = [NSString stringWithFormat:@"%d%%", (int)(percentage * 100)];
             [self.hud.button setTitle:LOC(@"CANCEL") forState:UIControlStateNormal];
-            [self.hud.button addTarget:self action:@selector(cancelDownloading:) forControlEvents:UIControlEventTouchUpInside];
+            if (self.hud.button.tag != 997) {
+                self.hud.button.tag = 997;
+                [self.hud.button addTarget:self action:@selector(cancelDownloading:) forControlEvents:UIControlEventTouchUpInside];
+            }
 
             UIButton *cancelButton = [UIButton buttonWithType:UIButtonTypeSystem];
             [cancelButton setTag:998];
@@ -138,20 +190,22 @@
 }
 
 - (void)downloadImage:(NSURL *)link {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    if (!link) return;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSData *imageData = [NSData dataWithContentsOfURL:link];
         UIImage *image = [UIImage imageWithData:imageData];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (image) UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil);
+            self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
+            self.hud.mode = MBProgressHUDModeCustomView;
+            self.hud.label.text = LOC(@"SAVED_TO_PHOTOS");
 
-        if (image) UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil);
-        self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
-        self.hud.mode = MBProgressHUDModeCustomView;
-        self.hud.label.text = LOC(@"SAVED_TO_PHOTOS");
+            UIImageView *checkmarkImageView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:@"checkmark"]];
+            checkmarkImageView.contentMode = UIViewContentModeScaleAspectFit;
+            self.hud.customView = checkmarkImageView;
 
-        UIImageView *checkmarkImageView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:@"checkmark"]];
-        checkmarkImageView.contentMode = UIViewContentModeScaleAspectFit;
-        self.hud.customView = checkmarkImageView;
-
-        [self.hud hideAnimated:YES afterDelay:2.0];
+            [self.hud hideAnimated:YES afterDelay:2.0];
+        });
     });
 }
 

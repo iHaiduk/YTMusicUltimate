@@ -1,4 +1,11 @@
 #import "YTMDownloads.h"
+#import "../Utils/YTMUPrefs.h"
+
+@interface YTMDownloads ()
+@property (nonatomic, weak) AVPlayer *offlinePlayer;
+@property (nonatomic) NSInteger offlineIndex;
+@property (nonatomic, strong) id endObserver;
+@end
 
 @implementation YTMDownloads
 
@@ -58,6 +65,7 @@
 }
 
 - (void)dealloc {
+    if (self.endObserver) [[NSNotificationCenter defaultCenter] removeObserver:self.endObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -279,17 +287,53 @@
     return YES;
 }
 
+- (AVPlayerItem *)playerItemForIndex:(NSInteger)index {
+    NSURL *documentsURL = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
+    NSURL *audioURL = [documentsURL URLByAppendingPathComponent:[NSString stringWithFormat:@"YTMusicUltimate/%@", self.audioFiles[index]]];
+    NSString *baseName = [self.audioFiles[index] stringByDeletingPathExtension];
+    NSString *documentsDirectory = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+
+    AVPlayerItem *playerItem = [AVPlayerItem playerItemWithURL:audioURL];
+    AVMutableMetadataItem *titleMetadataItem = [AVMutableMetadataItem metadataItem];
+    titleMetadataItem.key = AVMetadataCommonKeyTitle;
+    titleMetadataItem.keySpace = AVMetadataKeySpaceCommon;
+    titleMetadataItem.value = baseName;
+
+    AVMutableMetadataItem *artworkMetadataItem = [AVMutableMetadataItem metadataItem];
+    artworkMetadataItem.key = AVMetadataCommonKeyArtwork;
+    artworkMetadataItem.keySpace = AVMetadataKeySpaceCommon;
+    UIImage *artworkImage = [UIImage imageWithContentsOfFile:[[documentsDirectory stringByAppendingPathComponent:@"YTMusicUltimate"] stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.png", baseName]]];
+    artworkMetadataItem.value = UIImagePNGRepresentation(artworkImage);
+
+    playerItem.externalMetadata = @[titleMetadataItem, artworkMetadataItem];
+    return playerItem;
+}
+
+// offlineAutoplayNext: when a downloaded track ends, move to the next file
+// in the list instead of stopping. Checked again at end-of-track time so
+// toggling the pref mid-playback takes effect.
+- (void)observeEndOfItem:(AVPlayerItem *)item {
+    if (self.endObserver) [[NSNotificationCenter defaultCenter] removeObserver:self.endObserver];
+    __weak typeof(self) weakSelf = self;
+    self.endObserver = [[NSNotificationCenter defaultCenter] addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                                                                         object:item
+                                                                          queue:NSOperationQueue.mainQueue
+                                                                     usingBlock:^(NSNotification *note) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self || !YTMUBool(@"offlineAutoplayNext")) return;
+        NSInteger next = self.offlineIndex + 1;
+        if (next >= (NSInteger)self.audioFiles.count || !self.offlinePlayer) return;
+        self.offlineIndex = next;
+        AVPlayerItem *nextItem = [self playerItemForIndex:next];
+        [self observeEndOfItem:nextItem];
+        [self.offlinePlayer replaceCurrentItemWithPlayerItem:nextItem];
+        [self.offlinePlayer play];
+    }];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     // Playing song can conflict with YTMusicPlayer
-    if (indexPath.section == 0) {
-        NSURL *documentsURL = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
-        NSURL *audioURL = [documentsURL URLByAppendingPathComponent:[NSString stringWithFormat:@"YTMusicUltimate/%@", self.audioFiles[indexPath.row]]];
-        NSString *imageName = [NSString stringWithFormat:@"%@.png", [self.audioFiles[indexPath.row] stringByDeletingPathExtension]];
-        NSString *documentsDirectory = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
-
-        NSString *authorTitleString = [self.audioFiles[indexPath.row] stringByDeletingPathExtension];
-        // NSArray *components = [authorTitleString componentsSeparatedByString:@" - "];
-
+    if (indexPath.section == 0 && indexPath.row < (NSInteger)self.audioFiles.count) {
         AVAudioSession *audioSession = [AVAudioSession sharedInstance];
 
         NSError *setCategoryError = nil;
@@ -306,27 +350,13 @@
             NSLog(@"Error activating AVAudioSession: %@", activationError.localizedDescription);
         }
 
-        AVPlayerItem *playerItem = [AVPlayerItem playerItemWithURL:audioURL];
-        AVMutableMetadataItem *titleMetadataItem = [AVMutableMetadataItem metadataItem];
-        titleMetadataItem.key = AVMetadataCommonKeyTitle;
-        titleMetadataItem.keySpace = AVMetadataKeySpaceCommon;
-        titleMetadataItem.value = authorTitleString;
-
-        // AVMutableMetadataItem *authorMetadataItem = [AVMutableMetadataItem metadataItem];
-        // authorMetadataItem.key = AVMetadataCommonKeyAlbumName; // It doesn't works
-        // authorMetadataItem.keySpace = AVMetadataKeySpaceCommon;
-        // authorMetadataItem.value = components[0];
-
-        AVMutableMetadataItem *artworkMetadataItem = [AVMutableMetadataItem metadataItem];
-        artworkMetadataItem.key = AVMetadataCommonKeyArtwork;
-        artworkMetadataItem.keySpace = AVMetadataKeySpaceCommon;
-        UIImage *artworkImage = [UIImage imageWithContentsOfFile:[[documentsDirectory stringByAppendingPathComponent:@"YTMusicUltimate"] stringByAppendingPathComponent:imageName]];
-        artworkMetadataItem.value = UIImagePNGRepresentation(artworkImage);
-
-        playerItem.externalMetadata = @[titleMetadataItem, artworkMetadataItem];
+        self.offlineIndex = indexPath.row;
+        AVPlayerItem *playerItem = [self playerItemForIndex:indexPath.row];
+        [self observeEndOfItem:playerItem];
 
         AVPlayerViewController *playerViewController = [[AVPlayerViewController alloc] init];
         AVPlayer *player = [AVPlayer playerWithPlayerItem:playerItem];
+        self.offlinePlayer = player;
         playerViewController.player = player;
 
         [self presentViewController:playerViewController animated:YES completion:^{
