@@ -1,4 +1,5 @@
 #import "YTMUBackgroundDownload.h"
+#import "YTMUPrefs.h"
 #import "../Headers/Localization.h"
 #import "MobileFFmpeg/MobileFFmpeg.h"
 #import "MobileFFmpeg/MobileFFmpegConfig.h"
@@ -7,13 +8,35 @@
 
 static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.background-downloads";
 
+NSLock *YTMUFFmpegLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
+    return lock;
+}
+
+// taskDescription is "base64(jobID)|generation|index": jobIDs can
+// contain "|" (author - title fallback) and stale tasks from a previous
+// incarnation of the same job must not write into the new one.
+static NSString *YTMUEncodeJobID(NSString *jobID) {
+    return [[jobID dataUsingEncoding:NSUTF8StringEncoding]
+            base64EncodedStringWithOptions:0];
+}
+static NSString *YTMUDecodeJobID(NSString *encoded) {
+    NSData *data = [[NSData alloc] initWithBase64EncodedString:encoded options:0];
+    return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+}
+
 @interface YTMUBackgroundDownloadManager () <NSURLSessionDownloadDelegate>
 @property (nonatomic, strong) NSURLSession *session;
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *jobs; // persisted queue, main thread only
 @property (nonatomic, strong) NSMutableDictionary<NSString *, MBProgressHUD *> *huds;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, void (^)(void)> *fallbacks;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *retries;
-@property (nonatomic, copy) void (^backgroundCompletionHandler)(void);
+@property (nonatomic, strong) NSMutableArray<void (^)(void)> *backgroundCompletionHandlers;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, id> *owners;
+@property (nonatomic, strong) NSMutableSet<NSString *> *reconciling;
+@property (nonatomic) NSTimeInterval lastHUDUpdate;
 @property (nonatomic) BOOL muxing;
 @property (nonatomic, strong) NSMutableSet<NSString *> *preparing;
 @end
@@ -23,8 +46,10 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
 + (void)load {
     // Resume after relaunch (including a background-session relaunch,
     // where the app starts in the background to deliver events).
+    // Synchronous: UIKit may deliver handleEventsForBackgroundURLSession
+    // during launch, before the main queue drains.
+    [[self sharedManager] installAppDelegateHook];
     dispatch_async(dispatch_get_main_queue(), ^{
-        [[self sharedManager] installAppDelegateHook];
         [[self sharedManager] resumePendingJobs];
     });
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -51,6 +76,9 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
         _fallbacks = [NSMutableDictionary dictionary];
         _retries = [NSMutableDictionary dictionary];
         _preparing = [NSMutableSet set];
+        _backgroundCompletionHandlers = [NSMutableArray array];
+        _owners = [NSMutableDictionary dictionary];
+        _reconciling = [NSMutableSet set];
         [self loadQueue];
     }
     return self;
@@ -82,7 +110,9 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
                   (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
         [safe appendFormat:@"%C", ok ? c : (unichar)'_'];
     }
-    return safe.length ? safe : @"job";
+    NSUInteger hash = 5381;
+    for (NSUInteger i = 0; i < jobID.length; i++) hash = hash * 33 + [jobID characterAtIndex:i];
+    return [NSString stringWithFormat:@"%@-%lx", safe.length ? safe : @"job", (unsigned long)hash];
 }
 
 - (NSURL *)partsURLForJob:(NSDictionary *)job {
@@ -101,7 +131,9 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
 - (void)loadQueue {
     NSArray *saved = [NSArray arrayWithContentsOfURL:[self queueURL]];
     for (id entry in saved) {
-        if ([entry isKindOfClass:[NSDictionary class]] && entry[@"id"] && entry[@"mediaName"]) {
+        if ([entry isKindOfClass:[NSDictionary class]] &&
+            [entry[@"id"] isKindOfClass:[NSString class]] &&
+            [entry[@"mediaName"] isKindOfClass:[NSString class]]) {
             [self.jobs addObject:[entry mutableCopy]];
         }
     }
@@ -126,6 +158,7 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
             [NSURLSessionConfiguration backgroundSessionConfigurationWithIdentifier:YTMUBackgroundSessionID];
         config.sessionSendsLaunchEvents = YES;
         config.discretionary = NO;
+        config.waitsForConnectivity = YES;
         self.session = [NSURLSession sessionWithConfiguration:config
                                                      delegate:self
                                                 delegateQueue:nil];
@@ -149,12 +182,23 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
     SEL selector = @selector(application:handleEventsForBackgroundURLSession:completionHandler:);
     Method existing = class_getInstanceMethod(delegateClass, selector);
     IMP originalIMP = existing ? method_getImplementation(existing) : NULL;
+    BOOL definedDirectly = NO;
+    unsigned int methodCount = 0;
+    Method *methods = class_copyMethodList(delegateClass, &methodCount);
+    for (unsigned int i = 0; i < methodCount; i++) {
+        if (method_getName(methods[i]) == selector) definedDirectly = YES;
+    }
+    free(methods);
     YTMUBackgroundDownloadManager *manager = self;
     IMP newIMP = imp_implementationWithBlock(^(id _self, UIApplication *application,
                                                 NSString *identifier,
                                                 void (^completionHandler)(void)) {
         if ([identifier isEqualToString:YTMUBackgroundSessionID]) {
-            manager.backgroundCompletionHandler = completionHandler;
+            if (completionHandler) {
+                @synchronized (manager.backgroundCompletionHandlers) {
+                    [manager.backgroundCompletionHandlers addObject:[completionHandler copy]];
+                }
+            }
             dispatch_async(dispatch_get_main_queue(), ^{ [manager resumePendingJobs]; });
         } else if (originalIMP) {
             ((void (*)(id, SEL, UIApplication *, NSString *, void (^)(void)))originalIMP)(
@@ -163,9 +207,11 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
             completionHandler();
         }
     });
-    if (existing) {
+    if (definedDirectly) {
         method_setImplementation(existing, newIMP);
     } else {
+        // Inherited or absent: override in YTMAppDelegate only, never
+        // mutate a superclass shared with other delegates.
         class_addMethod(delegateClass, selector, newIMP, "v@:@@@");
     }
 }
@@ -177,17 +223,25 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
                 duration:(NSInteger)duration
              playlistURL:(NSString *)playlistURL
                      hud:(MBProgressHUD *)hud
+                   owner:(id)owner
                 fallback:(void (^)(void))fallback {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (jobID.length == 0 || playlistURL.length == 0) {
             if (fallback) fallback();
             return;
         }
-        if (hud) self.huds[jobID] = hud;
-        if ([self jobWithID:jobID]) { // already queued: dedup, just refresh HUD
+        if ([self jobWithID:jobID]) { // already queued: dedup
+            if (self.huds[jobID] && hud && self.huds[jobID] != hud) {
+                [hud hideAnimated:NO]; // do not orphan a second HUD
+            } else if (hud) {
+                self.huds[jobID] = hud;
+            }
+            if (owner) self.owners[jobID] = owner;
             [self updateHUDForJob:[self jobWithID:jobID]];
             return;
         }
+        if (hud) self.huds[jobID] = hud;
+        if (owner) self.owners[jobID] = owner;
         NSMutableDictionary *job = [@{
             @"id": jobID,
             @"mediaName": mediaName ?: jobID,
@@ -196,6 +250,9 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
             @"status": @"pending",
             @"segments": @[],
             @"ext": @"ts",
+            @"generation": [NSUUID UUID].UUIDString,
+            @"muxRetries": @0,
+            @"prepareRetries": @0,
         } mutableCopy];
         [self.jobs addObject:job];
         if (fallback) self.fallbacks[jobID] = fallback;
@@ -210,7 +267,8 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
     dispatch_async(dispatch_get_main_queue(), ^{
         NSMutableDictionary *job = [self jobWithID:jobID];
         if (!job) return;
-        NSString *prefix = [NSString stringWithFormat:@"%@|", jobID];
+        NSString *prefix = [NSString stringWithFormat:@"%@|", YTMUEncodeJobID(jobID)];
+        if ([job[@"status"] isEqualToString:@"muxing"]) [MobileFFmpeg cancel];
         [[self backgroundSession] getAllTasksWithCompletionHandler:^(NSArray<NSURLSessionTask *> *tasks) {
             for (NSURLSessionTask *task in tasks) {
                 if ([task.taskDescription hasPrefix:prefix]) [task cancel];
@@ -219,6 +277,7 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
         [[NSFileManager defaultManager] removeItemAtURL:[self partsURLForJob:job] error:nil];
         [self.jobs removeObject:job];
         [self.huds removeObjectForKey:jobID];
+        [self.owners removeObjectForKey:jobID];
         [self.fallbacks removeObjectForKey:jobID];
         [self saveQueue];
         [self processQueue];
@@ -229,8 +288,11 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
 
 - (void)resumePendingJobs {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.jobs.count == 0) return;
-        (void)[self backgroundSession]; // reattach so pending events are delivered
+        // Always (re)create the session, even with an empty queue:
+        // otherwise URLSessionDidFinishEvents never fires and the
+        // system completion handler is never called.
+        (void)[self backgroundSession];
+        if (self.jobs.count == 0 || !YTMUEnabled()) return;
         [self processQueue];
     });
 }
@@ -274,14 +336,39 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
         [[UIApplication sharedApplication] endBackgroundTask:bgTask];
         bgTask = UIBackgroundTaskInvalid;
     }];
+    NSString *playlistURLString = [job[@"playlistURL"] copy];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSArray<NSString *> *segments = nil;
         NSString *ext = @"ts";
-        NSURL *playlistURL = [NSURL URLWithString:job[@"playlistURL"]];
-        NSData *data = playlistURL ? [NSData dataWithContentsOfURL:playlistURL] : nil;
+        BOOL transportError = NO;
+        NSURL *playlistURL = [NSURL URLWithString:playlistURLString];
+        NSData *data = nil;
+        if (playlistURL) {
+            __block NSData *responseData = nil;
+            __block NSInteger statusCode = 0;
+            __block NSError *requestError = nil;
+            dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+            [[[NSURLSession sharedSession] dataTaskWithURL:playlistURL
+                                         completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                responseData = d;
+                requestError = e;
+                if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+                    statusCode = [(NSHTTPURLResponse *)r statusCode];
+                }
+                dispatch_semaphore_signal(semaphore);
+            }] resume];
+            dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+            if (requestError || statusCode == 0) transportError = YES;
+            else if (statusCode >= 200 && statusCode < 300) data = responseData;
+        }
         NSString *playlist = data ? [[NSString alloc] initWithData:data
                                                            encoding:NSUTF8StringEncoding] : nil;
-        if (playlist && ![playlist containsString:@"#EXT-X-KEY"]) {
+        BOOL validPlaylist = playlist &&
+            [[playlist stringByTrimmingCharactersInSet:
+              [NSCharacterSet whitespaceAndNewlineCharacterSet]] hasPrefix:@"#EXTM3U"] &&
+            ![playlist containsString:@"#EXT-X-KEY"] &&
+            ![playlist containsString:@"#EXT-X-BYTERANGE"];
+        if (validPlaylist) {
             NSMutableArray<NSString *> *found = [NSMutableArray array];
             for (NSString *rawLine in [playlist componentsSeparatedByString:@"\n"]) {
                 NSString *line = [rawLine stringByTrimmingCharactersInSet:
@@ -295,7 +382,8 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
                 }
                 if (uri.length == 0) continue;
                 NSURL *resolved = [[NSURL URLWithString:uri relativeToURL:playlistURL] absoluteURL];
-                if (resolved) [found addObject:resolved.absoluteString];
+                if (!resolved) { found = nil; break; } // never silently drop a segment
+                [found addObject:resolved.absoluteString];
             }
             if (found.count > 0) {
                 segments = found;
@@ -309,6 +397,18 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
                 [[UIApplication sharedApplication] endBackgroundTask:bgTask];
             }
             if (![self.jobs containsObject:job]) return; // cancelled meanwhile
+            if (!segments && transportError &&
+                [job[@"prepareRetries"] integerValue] < 5) {
+                // Offline / transient: stay queued and retry with
+                // backoff instead of losing the job to the legacy path.
+                job[@"prepareRetries"] = @([job[@"prepareRetries"] integerValue] + 1);
+                job[@"status"] = @"pending";
+                [self saveQueue];
+                NSTimeInterval delay = MIN(60.0, 5.0 * pow(2.0, [job[@"prepareRetries"] doubleValue]));
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ [self processQueue]; });
+                return;
+            }
             if (!segments) {
                 // Not usable in background (encrypted/unparseable): hand
                 // back to the legacy in-process FFmpeg path.
@@ -316,11 +416,15 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
                 [self.jobs removeObject:job];
                 [self.fallbacks removeObjectForKey:job[@"id"]];
                 [self.huds removeObjectForKey:job[@"id"]];
+                [self.owners removeObjectForKey:job[@"id"]];
                 [self saveQueue];
                 if (fallback) fallback();
                 [self processQueue];
                 return;
             }
+            // Fresh segment list: stale parts from a previous
+            // incarnation/quality must never be reused.
+            [[NSFileManager defaultManager] removeItemAtURL:[self partsURLForJob:job] error:nil];
             job[@"segments"] = segments;
             job[@"ext"] = ext;
             job[@"status"] = @"downloading";
@@ -342,16 +446,22 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
         [self muxJob:job];
         return;
     }
-    NSString *prefix = [NSString stringWithFormat:@"%@|", job[@"id"]];
+    if ([self.reconciling containsObject:job[@"id"]]) return;
+    [self.reconciling addObject:job[@"id"]];
+    NSString *prefix = [NSString stringWithFormat:@"%@|%@|",
+                        YTMUEncodeJobID(job[@"id"]), job[@"generation"] ?: @""];
     [[self backgroundSession] getAllTasksWithCompletionHandler:^(NSArray<NSURLSessionTask *> *tasks) {
         NSMutableSet<NSString *> *inFlight = [NSMutableSet set];
         for (NSURLSessionTask *task in tasks) {
             if ([task.taskDescription hasPrefix:prefix]) [inFlight addObject:task.taskDescription];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            [self.reconciling removeObject:job[@"id"]];
             if (![self.jobs containsObject:job]) return;
             for (NSUInteger i = 0; i < segments.count; i++) {
-                NSString *desc = [NSString stringWithFormat:@"%@|%lu", job[@"id"], (unsigned long)i];
+                NSString *desc = [NSString stringWithFormat:@"%@|%@|%lu",
+                                  YTMUEncodeJobID(job[@"id"]), job[@"generation"] ?: @"",
+                                  (unsigned long)i];
                 if ([inFlight containsObject:desc]) continue;
                 if ([[NSFileManager defaultManager] fileExistsAtPath:[self partURLForJob:job index:i].path]) continue;
                 NSURL *url = [NSURL URLWithString:segments[i]];
@@ -369,7 +479,9 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
     NSUInteger count = 0;
     NSArray *segments = job[@"segments"];
     for (NSUInteger i = 0; i < segments.count; i++) {
-        if ([[NSFileManager defaultManager] fileExistsAtPath:[self partURLForJob:job index:i].path]) count++;
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+                               attributesOfItemAtPath:[self partURLForJob:job index:i].path error:nil];
+        if ([attrs fileSize] > 0) count++;
     }
     return count;
 }
@@ -391,21 +503,22 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
         bgTask = UIBackgroundTaskInvalid;
     }];
 
+    NSDictionary *snapshot = [job copy];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSFileManager *fm = [NSFileManager defaultManager];
         NSURL *concatURL = [[self documentsURL] URLByAppendingPathComponent:
-                            [NSString stringWithFormat:@"%@.concat.%@", [self safeID:job[@"id"]], job[@"ext"] ?: @"ts"]];
+                            [NSString stringWithFormat:@"%@.concat.%@", [self safeID:snapshot[@"id"]], snapshot[@"ext"] ?: @"ts"]];
         NSURL *destinationURL = [[self documentsURL] URLByAppendingPathComponent:
-                                 [NSString stringWithFormat:@"%@.m4a", job[@"id"]]];
+                                 [NSString stringWithFormat:@"%@.m4a", snapshot[@"id"]]];
         NSURL *outputURL = [[self folderURL] URLByAppendingPathComponent:
-                            [NSString stringWithFormat:@"%@.m4a", job[@"mediaName"]]];
+                            [NSString stringWithFormat:@"%@.m4a", snapshot[@"mediaName"]]];
         [fm removeItemAtURL:concatURL error:nil];
         [fm createFileAtPath:concatURL.path contents:nil attributes:nil];
         NSFileHandle *handle = [NSFileHandle fileHandleForWritingToURL:concatURL error:nil];
         BOOL concatOK = handle != nil;
-        NSArray *segments = job[@"segments"];
+        NSArray *segments = snapshot[@"segments"];
         for (NSUInteger i = 0; concatOK && i < segments.count; i++) {
-            NSData *part = [NSData dataWithContentsOfURL:[self partURLForJob:job index:i]];
+            NSData *part = [NSData dataWithContentsOfURL:[self partURLForJob:snapshot index:i]];
             if (part.length == 0) { concatOK = NO; break; }
             @try { [handle writeData:part]; } @catch (NSException *e) { concatOK = NO; }
         }
@@ -416,14 +529,16 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
             NSString *in = [concatURL.path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
             NSString *out = [destinationURL.path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
             [fm removeItemAtURL:destinationURL error:nil];
+            [YTMUFFmpegLock() lock];
             returnCode = [MobileFFmpeg execute:
                           [NSString stringWithFormat:@"-y -i '%@' -c copy '%@'", in, out]];
             if (returnCode != RETURN_CODE_SUCCESS) {
                 // Segment container may need a re-encode to land in m4a.
                 [fm removeItemAtURL:destinationURL error:nil];
                 returnCode = [MobileFFmpeg execute:
-                              [NSString stringWithFormat:@"-y -i '%@' -c:a aac -b:a 256k '%@'", in, out]];
+                              [NSString stringWithFormat:@"-y -i '%@' -c:a aac -b:a 256k -vn '%@'", in, out]];
             }
+            [YTMUFFmpegLock() unlock];
         }
         [fm removeItemAtURL:concatURL error:nil];
 
@@ -457,18 +572,30 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
                 [self postNotificationForJob:job success:YES];
             } else {
                 [fm removeItemAtURL:destinationURL error:nil];
-                // Parts stay on disk and the job stays queued as ready:
-                // the next foregrounding retries the remux instead of
-                // losing a fully downloaded track. Not calling
-                // processQueue here avoids a remux failure loop.
-                job[@"status"] = @"ready";
-                [self saveQueue];
+                NSInteger retries = [job[@"muxRetries"] integerValue] + 1;
+                job[@"muxRetries"] = @(retries);
                 [self showErrorHUD:hud];
                 [self postNotificationForJob:job success:NO];
+                if (retries >= 3) {
+                    // Terminal: do not block the queue forever.
+                    [fm removeItemAtURL:[self partsURLForJob:job] error:nil];
+                    [self.jobs removeObject:job];
+                    [self.huds removeObjectForKey:job[@"id"]];
+                    [self.owners removeObjectForKey:job[@"id"]];
+                } else {
+                    // Parts stay on disk; retry on next foregrounding,
+                    // rotated behind other jobs so they are not blocked.
+                    job[@"status"] = @"ready";
+                    [self.jobs removeObject:job];
+                    [self.jobs addObject:job];
+                }
+                [self saveQueue];
+                [self processQueue];
                 return;
             }
             [self.jobs removeObject:job];
             [self.huds removeObjectForKey:job[@"id"]];
+            [self.owners removeObjectForKey:job[@"id"]];
             [self saveQueue];
             [self processQueue];
         });
@@ -480,6 +607,8 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
 - (void)updateHUDForJob:(NSDictionary *)job {
     MBProgressHUD *hud = self.huds[job[@"id"]];
     if (!hud) return;
+    hud.hidden = (self.jobs.firstObject != job);
+    if (hud.hidden) return;
     NSUInteger total = [job[@"segments"] count];
     NSUInteger done = total ? [self downloadedCountForJob:job] : 0;
     hud.mode = MBProgressHUDModeAnnularDeterminate;
@@ -519,17 +648,20 @@ static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.backgroun
 }
 
 - (void)postNotificationForJob:(NSDictionary *)job success:(BOOL)success {
-    if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) return;
+    NSString *mediaName = [job[@"mediaName"] copy];
+    NSString *jobID = [job[@"id"] copy];
+    if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive && self.huds[jobID]) return;
     UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
     [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
         if (settings.authorizationStatus != UNAuthorizationStatusAuthorized &&
-            settings.authorizationStatus != UNAuthorizationStatusProvisional) return;
+            settings.authorizationStatus != UNAuthorizationStatusProvisional &&
+            settings.authorizationStatus != UNAuthorizationStatusEphemeral) return;
         UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
-        content.title = job[@"mediaName"];
+        content.title = mediaName;
         content.body = LOC(success ? @"DOWNLOAD_DONE" : @"DOWNLOAD_FAILED");
         content.sound = [UNNotificationSound defaultSound];
         UNNotificationRequest *request =
-            [UNNotificationRequest requestWithIdentifier:[NSString stringWithFormat:@"ytmu-%@", job[@"id"]]
+            [UNNotificationRequest requestWithIdentifier:[NSString stringWithFormat:@"ytmu-%@", jobID]
                                                  content:content
                                                  trigger:nil];
         [center addNotificationRequest:request withCompletionHandler:nil];
@@ -554,18 +686,20 @@ didFinishDownloadingToURL:(NSURL *)location {
     // destination from the persisted queue snapshot instead.
     NSArray *saved = [NSArray arrayWithContentsOfURL:[self queueURL]];
     NSArray<NSString *> *parts = [downloadTask.taskDescription componentsSeparatedByString:@"|"];
-    if (parts.count != 2) return;
+    if (parts.count != 3) return;
+    NSString *jobID = YTMUDecodeJobID(parts[0]);
     for (NSDictionary *entry in saved) {
-        if ([entry[@"id"] isEqualToString:parts[0]]) { job = [entry mutableCopy]; break; }
+        if ([entry[@"id"] isEqualToString:jobID] &&
+            [entry[@"generation"] isEqualToString:parts[1]]) { job = [entry mutableCopy]; break; }
     }
-    if (!job) return;
-    index = (NSUInteger)parts[1].integerValue;
+    if (!job) return; // stale task from a cancelled/previous incarnation
+    index = (NSUInteger)parts[2].integerValue;
     NSURL *destination = [self partURLForJob:job index:index];
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm removeItemAtURL:destination error:nil];
     [fm moveItemAtURL:location toURL:destination error:nil];
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSMutableDictionary *live = [self jobWithID:parts[0]];
+        NSMutableDictionary *live = [self jobWithID:jobID];
         if (!live) return;
         [self updateHUDForJob:live];
         if ([self downloadedCountForJob:live] == [live[@"segments"] count] &&
@@ -582,10 +716,13 @@ didFinishDownloadingToURL:(NSURL *)location {
       didWriteData:(int64_t)bytesWritten
  totalBytesWritten:(int64_t)totalBytesWritten
 totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - self.lastHUDUpdate < 0.5) return;
+    self.lastHUDUpdate = now;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSArray<NSString *> *parts = [downloadTask.taskDescription componentsSeparatedByString:@"|"];
-        if (parts.count != 2) return;
-        NSMutableDictionary *job = [self jobWithID:parts[0]];
+        if (parts.count != 3) return;
+        NSMutableDictionary *job = [self jobWithID:YTMUDecodeJobID(parts[0])];
         if (job) [self updateHUDForJob:job];
     });
 }
@@ -598,10 +735,10 @@ didCompleteWithError:(NSError *)error {
     // in didFinishDownloadingToURL: fall through to retry/fail below.
     dispatch_async(dispatch_get_main_queue(), ^{
         NSArray<NSString *> *parts = [task.taskDescription componentsSeparatedByString:@"|"];
-        if (parts.count != 2) return;
-        NSMutableDictionary *job = [self jobWithID:parts[0]];
-        if (!job) return;
-        NSUInteger index = (NSUInteger)parts[1].integerValue;
+        if (parts.count != 3) return;
+        NSMutableDictionary *job = [self jobWithID:YTMUDecodeJobID(parts[0])];
+        if (!job || ![job[@"generation"] isEqualToString:parts[1]]) return;
+        NSUInteger index = (NSUInteger)parts[2].integerValue;
         if ([[NSFileManager defaultManager] fileExistsAtPath:[self partURLForJob:job index:index].path]) return;
         NSString *retryKey = task.taskDescription;
         NSUInteger retries = self.retries[retryKey].unsignedIntegerValue;
@@ -619,23 +756,38 @@ didCompleteWithError:(NSError *)error {
         // Segment URL likely expired or network is gone: fail the job,
         // keep parts out of the library, tell the user.
         [self.retries removeObjectForKey:retryKey];
+        NSString *prefix = [NSString stringWithFormat:@"%@|%@|",
+                            YTMUEncodeJobID(job[@"id"]), job[@"generation"] ?: @""];
+        [[self backgroundSession] getAllTasksWithCompletionHandler:^(NSArray<NSURLSessionTask *> *tasks) {
+            for (NSURLSessionTask *sibling in tasks) {
+                if ([sibling.taskDescription hasPrefix:prefix]) [sibling cancel];
+            }
+        }];
         [[NSFileManager defaultManager] removeItemAtURL:[self partsURLForJob:job] error:nil];
         [self showErrorHUD:self.huds[job[@"id"]]];
         [self postNotificationForJob:job success:NO];
         [self.jobs removeObject:job];
         [self.huds removeObjectForKey:job[@"id"]];
+        [self.owners removeObjectForKey:job[@"id"]];
         [self saveQueue];
         [self processQueue];
     });
 }
 
 - (void)URLSessionDidFinishEventsForBackgroundURLSession:(NSURLSession *)session {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    // Resume synchronously before calling the system handler, or iOS
+    // may suspend us before missing segment tasks are recreated.
+    void (^finish)(void) = ^{
         [self resumePendingJobs];
-        void (^handler)(void) = self.backgroundCompletionHandler;
-        self.backgroundCompletionHandler = nil;
-        if (handler) handler();
-    });
+        NSArray<void (^)(void)> *handlers;
+        @synchronized (self.backgroundCompletionHandlers) {
+            handlers = [self.backgroundCompletionHandlers copy];
+            [self.backgroundCompletionHandlers removeAllObjects];
+        }
+        for (void (^handler)(void) in handlers) handler();
+    };
+    if ([NSThread isMainThread]) finish();
+    else dispatch_sync(dispatch_get_main_queue(), finish);
 }
 
 @end

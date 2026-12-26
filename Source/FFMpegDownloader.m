@@ -48,17 +48,18 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
         [self.hud.button setTitle:LOC(@"CANCEL") forState:UIControlStateNormal];
         [self.hud.button removeTarget:nil action:NULL forControlEvents:UIControlEventTouchUpInside];
         [self.hud.button addTarget:self action:@selector(cancelDownloading:) forControlEvents:UIControlEventTouchUpInside];
-        __weak typeof(self) weakSelf = self;
+        // The manager retains owner (self) until a terminal state, so
+        // the HUD Cancel target and this fallback stay alive.
         [[YTMUBackgroundDownloadManager sharedManager]
             enqueueJobWithID:self.tempName
                    mediaName:self.mediaName
                     duration:self.duration
                  playlistURL:audioURL
                          hud:self.hud
+                       owner:self
                     fallback:^{
-                        __strong typeof(weakSelf) strongSelf = weakSelf;
-                        strongSelf.backgroundJobID = nil;
-                        [strongSelf downloadAudioLegacy:audioURL];
+                        self.backgroundJobID = nil;
+                        [self downloadAudioLegacy:audioURL];
                     }];
         return;
     }
@@ -126,7 +127,9 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSString *quotedURL = [audioURL stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
         NSString *quotedPath = [destinationURL.path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+        [YTMUFFmpegLock() lock];
         int returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:@"-i '%@' -c copy '%@'", quotedURL, quotedPath]];
+        [YTMUFFmpegLock() unlock];
         dispatch_async(dispatch_get_main_queue(), ^{
             self->finished = YES;
             if (returnCode == RETURN_CODE_SUCCESS) {

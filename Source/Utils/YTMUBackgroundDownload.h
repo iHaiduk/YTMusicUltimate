@@ -16,6 +16,10 @@
 // and segment files to Documents/YTMusicUltimate/.parts/<job>/, so an
 // interrupted queue resumes on the next launch. FFmpeg is only used for
 // the final local remux of the concatenated segments into .m4a.
+// Serializes MobileFFmpeg execution between the background remux and
+// the legacy in-process download path (MobileFFmpeg is global).
+extern NSLock *YTMUFFmpegLock(void);
+
 @interface YTMUBackgroundDownloadManager : NSObject
 
 + (instancetype)sharedManager;
@@ -29,6 +33,7 @@
                 duration:(NSInteger)duration
              playlistURL:(NSString *)playlistURL
                      hud:(MBProgressHUD *)hud
+                   owner:(id)owner
                 fallback:(void (^)(void))fallback;
 
 - (void)cancelJobWithID:(NSString *)jobID;
