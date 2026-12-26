@@ -244,6 +244,7 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 118)];
     UISearchBar *search = [[UISearchBar alloc] init];
     search.placeholder = LOC(@"SEARCH_DOWNLOADS");
+    search.text = self.searchText;
     search.delegate = self;
     search.searchBarStyle = UISearchBarStyleMinimal;
     search.tintColor = [UIColor whiteColor];
