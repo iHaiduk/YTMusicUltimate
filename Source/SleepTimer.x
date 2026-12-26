@@ -32,6 +32,8 @@ static NSDate *sleepEndDate = nil;
 static NSInteger sleepLastMinutes = 0;
 static float sleepOriginalVolume = 0;
 static BOOL sleepVolumeCaptured = NO;
+static NSUInteger sleepGeneration = 0; // invalidates deferred timer scheduling
+static NSTimeInterval sleepLastFade = 0;
 
 static YTSingleVideoController *sleepActiveVideo(void) {
     YTPlayerViewController *player = sleepPlayer;
@@ -42,10 +44,8 @@ static YTSingleVideoController *sleepActiveVideo(void) {
 static void sleepRestoreVolume(void) {
     if (!sleepVolumeCaptured) return;
     YTSingleVideoController *video = sleepActiveVideo();
-    if (video && [video respondsToSelector:@selector(setVolume:)]) {
-        @try { [video setVolume:sleepOriginalVolume]; } @catch (NSException *e) {}
-    }
-    sleepVolumeCaptured = NO;
+    if (!video || ![video respondsToSelector:@selector(setVolume:)]) return; // retry later
+    @try { [video setVolume:sleepOriginalVolume]; sleepVolumeCaptured = NO; } @catch (NSException *e) {}
 }
 
 static void sleepApplyFade(NSTimeInterval remaining) {
@@ -64,6 +64,7 @@ static void sleepApplyFade(NSTimeInterval remaining) {
 }
 
 static void sleepStop(void) {
+    sleepGeneration++;
     [sleepTickTimer invalidate];
     sleepTickTimer = nil;
     sleepEndDate = nil;
@@ -92,7 +93,14 @@ static void sleepTick(void) {
         sleepFire();
         return;
     }
-    if (remaining <= 10.0 && YTMUBool(@"sleepTimerFade")) sleepApplyFade(remaining);
+    if (remaining <= 10.0) {
+        if (YTMUBool(@"sleepTimerFade")) {
+            NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+            if (now - sleepLastFade >= 0.25) { sleepLastFade = now; sleepApplyFade(remaining); }
+        } else if (sleepVolumeCaptured) {
+            sleepRestoreVolume(); // fade switched off mid-fade
+        }
+    }
 }
 
 static void sleepArm(NSInteger minutes) {
@@ -102,7 +110,9 @@ static void sleepArm(NSInteger minutes) {
     // 1s tick on the main run loop (YouMod pattern); the playback-time hooks
     // below also tick, so expiry/fade stay accurate while the run loop is
     // suspended (locked screen, background audio).
+    NSUInteger generation = sleepGeneration;
     void (^schedule)(void) = ^{
+        if (generation != sleepGeneration) return; // superseded/cancelled
         sleepTickTimer = [NSTimer timerWithTimeInterval:1.0 repeats:YES
                                                   block:^(NSTimer *timer) { sleepTick(); }];
         [[NSRunLoop mainRunLoop] addTimer:sleepTickTimer forMode:NSRunLoopCommonModes];
@@ -113,10 +123,10 @@ static void sleepArm(NSInteger minutes) {
 
 static void sleepPrefsChanged(void) {
     if (!YTMUEnabled()) {
-        // Master switch off: cancel, and forget the value so re-enabling
-        // the tweak re-arms from the still-set duration.
+        // Master switch off: cancel. Remember the value so re-enabling
+        // the tweak does not silently arm a leftover duration.
         sleepStop();
-        sleepLastMinutes = -1;
+        sleepLastMinutes = YTMUInt(@"sleepTimerMinutes");
         return;
     }
     NSInteger minutes = YTMUInt(@"sleepTimerMinutes");
@@ -147,7 +157,7 @@ static void sleepPrefsChanged(void) {
 %ctor {
     // A leftover value from a previous launch does not arm the timer (see
     // semantics above); only a change from here on does.
-    sleepLastMinutes = YTMUEnabled() ? YTMUInt(@"sleepTimerMinutes") : -1;
+    sleepLastMinutes = YTMUInt(@"sleepTimerMinutes");
     [[NSNotificationCenter defaultCenter] addObserverForName:YTMUPrefsChangedNotification
                                                       object:nil
                                                        queue:nil

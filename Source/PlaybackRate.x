@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <math.h>
 #import <UIKit/UIKit.h>
 
 #import "Headers/YTPlayerViewController.h"
@@ -66,7 +67,7 @@ static double speedLastApplied = 0;
 static void applyPlaybackSpeed(void) {
     if (!YTMUEnabled()) return;
     double speed = YTMUDouble(@"playbackSpeed");
-    if (speed == 0 || speed == 1.0) return;
+    if (!isfinite(speed) || speed == 0 || speed == 1.0) return;
     if (speed < 0.25) speed = 0.25;
     if (speed > 3.0) speed = 3.0;
     YTPlayerViewController *player = speedPlayer;
