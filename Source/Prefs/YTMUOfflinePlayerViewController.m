@@ -217,31 +217,7 @@ typedef NS_ENUM(NSInteger, YTMURepeatMode) {
 
     AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
     NSDictionary *info = self.infoProvider ? self.infoProvider(fileName) : nil;
-    NSMutableArray<AVMetadataItem *> *external = [NSMutableArray array];
-    if ([info[@"title"] length] > 0) {
-        AVMutableMetadataItem *title = [AVMutableMetadataItem metadataItem];
-        title.key = AVMetadataCommonKeyTitle;
-        title.keySpace = AVMetadataKeySpaceCommon;
-        title.value = info[@"title"];
-        [external addObject:title];
-    }
-    if ([info[@"artist"] length] > 0) {
-        AVMutableMetadataItem *artist = [AVMutableMetadataItem metadataItem];
-        artist.key = AVMetadataCommonKeyArtist;
-        artist.keySpace = AVMetadataKeySpaceCommon;
-        artist.value = info[@"artist"];
-        [external addObject:artist];
-    }
     UIImage *artwork = info[@"artwork"];
-    NSData *artworkData = artwork ? UIImagePNGRepresentation(artwork) : nil;
-    if (artworkData.length > 0) {
-        AVMutableMetadataItem *art = [AVMutableMetadataItem metadataItem];
-        art.key = AVMetadataCommonKeyArtwork;
-        art.keySpace = AVMetadataKeySpaceCommon;
-        art.value = artworkData;
-        [external addObject:art];
-    }
-    item.externalMetadata = external;
 
     if (!self.player) self.player = [[AVPlayer alloc] init];
     [self.player replaceCurrentItemWithPlayerItem:item];

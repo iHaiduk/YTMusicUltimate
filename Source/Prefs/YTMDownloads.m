@@ -3,7 +3,7 @@
 #import "YTMUOfflinePlayerViewController.h"
 
 @interface YTMDownloads ()
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *metadataCache;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *metadataCache;
 @property (nonatomic, copy) NSString *folderArtist; // nil = library root
 @property (nonatomic, strong) NSArray<NSString *> *allAudioFiles;
 @end
