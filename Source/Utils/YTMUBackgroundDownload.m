@@ -108,7 +108,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         unichar c = [jobID characterAtIndex:i];
         BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
-        [safe appendFormat:@"%C", ok ? c : (unichar)'_'];
+        [safe appendFormat:@"%C", (unichar)(ok ? c : '_')];
     }
     NSUInteger hash = 5381;
     for (NSUInteger i = 0; i < jobID.length; i++) hash = hash * 33 + [jobID characterAtIndex:i];
@@ -653,9 +653,12 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
     if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive && self.huds[jobID]) return;
     UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
     [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
-        if (settings.authorizationStatus != UNAuthorizationStatusAuthorized &&
-            settings.authorizationStatus != UNAuthorizationStatusProvisional &&
-            settings.authorizationStatus != UNAuthorizationStatusEphemeral) return;
+        BOOL allowed = (settings.authorizationStatus == UNAuthorizationStatusAuthorized ||
+                        settings.authorizationStatus == UNAuthorizationStatusProvisional);
+        if (@available(iOS 14.0, *)) {
+            allowed = allowed || (settings.authorizationStatus == UNAuthorizationStatusEphemeral);
+        }
+        if (!allowed) return;
         UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
         content.title = mediaName;
         content.body = LOC(success ? @"DOWNLOAD_DONE" : @"DOWNLOAD_FAILED");

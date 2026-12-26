@@ -2,14 +2,13 @@
 #import "Headers/YTMNowPlayingView.h"
 #import "Headers/YTAssetLoader.h"
 #import "Headers/Localization.h"
+#import "Utils/YTMUPrefs.h"
 
 static NSInteger seekTime() {
     NSArray *seekTimes = @[@0, @10, @20, @30, @60];
     NSInteger index = YTMUInt(@"seekTime");
     return (index >= 0 && index < (NSInteger)seekTimes.count) ? [seekTimes[index] integerValue] : 0;
 }
-
-#import "Utils/YTMUPrefs.h"
 
 %hook YTMNowPlayingViewController
 - (void)viewDidLoad {

@@ -6,6 +6,10 @@
 // dictionary changes (our own writes post YTMUPrefsChangedNotification;
 // NSUserDefaultsDidChangeNotification covers any other writer).
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 extern NSString *const YTMUPrefsChangedNotification;
 
 NSDictionary *YTMUAllPrefs(void);
@@ -22,6 +26,10 @@ void YTMUReplacePrefs(NSDictionary *prefs);
 BOOL YTMUEnabled(void);
 BOOL YTMUSafeModeActive(void);
 void YTMUResetSafeMode(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 // Legacy per-file helper, kept as a one-line wrapper so existing call
 // sites stay untouched. The master key goes through YTMUEnabled() so
