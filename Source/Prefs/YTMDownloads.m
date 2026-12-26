@@ -29,8 +29,8 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 @property (nonatomic, copy) NSString *undoFileName;
 @property (nonatomic, strong) UILabel *sizeLabel;
 @property (nonatomic, strong) NSDictionary *cachedSavedState;
-@property (nonatomic, strong) NSLayoutConstraint *tableTopConstraint;
-@property (nonatomic, weak) UIView *hostNavigationBar;
+@property (nonatomic, strong) UIView *headerPanel;
+@property (nonatomic, strong) NSLayoutConstraint *panelTopConstraint;
 @end
 
 @implementation YTMDownloads
@@ -205,15 +205,15 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     self.tableView.backgroundColor = [UIColor colorWithRed:3/255.0 green:3/255.0 blue:3/255.0 alpha:1.0];
     self.view.backgroundColor = self.tableView.backgroundColor;
     [self.view addSubview:self.tableView];
-    // Pin to the safe area, not the full view: the host browse
-    // controller's view extends under the app's top bar, so a
-    // full-height table put the search/settings header underneath it.
-    // The top bar is a custom view that may sit below the safe area;
-    // viewDidLayoutSubviews measures it and adds the extra offset.
-    self.tableTopConstraint =
-        [self.tableView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor];
+    // The header (search, sort, Play all) is a pinned panel in this
+    // view, NOT the table's tableHeaderView. Three rounds of safe-area /
+    // contentInset / measuring the host top bar failed on device: the
+    // search row stayed under the Music bar until the user scrolled.
+    // A panel above the table, laid out by constraints, cannot be
+    // scrolled or inset under anything; the table starts below it.
+    [self buildHeader];
     [NSLayoutConstraint activateConstraints:@[
-        self.tableTopConstraint,
+        [self.tableView.topAnchor constraintEqualToAnchor:self.headerPanel.bottomAnchor],
         [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
         [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor]
@@ -223,7 +223,6 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     [[NSFileManager defaultManager] removeItemAtURL:
         [[self downloadsFolderURL] URLByAppendingPathComponent:@".trash"] error:nil];
     [self refreshAudioFiles];
-    [self buildHeader];
     [self maybeShowEmptyState];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadData)
         name:@"ReloadDataNotification" object:nil];
@@ -237,75 +236,23 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     [self refreshAudioFiles];
     [self buildHeader];
     [self.tableView reloadData];
-    // Apply the top-bar offset before the screen is seen, not on the
-    // first scroll: force a layout pass while parent/window are known.
-    [self.view setNeedsLayout];
-    [self.view layoutIfNeeded];
+    [self updatePanelTopOffset];
 }
 
-- (BOOL)isViewVisibleInHierarchy:(UIView *)view {
-    for (UIView *current = view; current; current = current.superview) {
-        if (current.hidden || current.alpha < 0.01) return NO;
-    }
-    return view.window != nil;
-}
-
-- (UIView *)findHostNavigationBarInView:(UIView *)view depth:(NSInteger)depth {
-    if (!view || depth > 16) return nil;
-    Class navClass = NSClassFromString(@"YTMNavigationBarView");
-    if (navClass && [view isKindOfClass:navClass] &&
-        view.bounds.size.height > 0 && [self isViewVisibleInHierarchy:view]) {
-        return view;
-    }
-    for (UIView *subview in view.subviews) {
-        UIView *found = [self findHostNavigationBarInView:subview depth:depth + 1];
-        if (found) return found;
-    }
-    return nil;
-}
-
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    // The app's top bar is a custom YTMNavigationBarView; it is not
-    // guaranteed to be inside the safe area. Measure where it actually
-    // ends and start the table below it so the search/settings header
-    // is never covered, whatever the host layout does.
-    if (![self isViewVisibleInHierarchy:self.hostNavigationBar]) {
-        // Prefer the host browse controller's own subtree; a window-wide
-        // search can cache another tab's top bar with a different frame.
-        self.hostNavigationBar =
-            [self findHostNavigationBarInView:self.parentViewController.view depth:0] ?:
-            [self findHostNavigationBarInView:self.view.window depth:0];
-    }
-    CGFloat extraTop = 0;
-    // Only the tab-embedded root sits under the host top bar; pushed
-    // folders and modal presentations have their own navigation bar.
-    // Embedded means our parent is the host browse controller, not a
-    // navigation controller. Do not test the navigation stack depth:
-    // the browse controller itself sits in a stack deeper than one, so
-    // a count check never applied the offset and the search row stayed
-    // under the top bar until the user pulled the content down.
+// Only the tab-embedded root sits under the host's Music bar: its view
+// is pinned to the host safe area, which starts above that bar, so the
+// panel needs a fixed clearance for the bar's height. This is a plain
+// constant, not a measurement: measuring the custom bar and feeding
+// contentInset is what failed on device three times. Pushed folders
+// and modal presentations have their own navigation bar and the safe
+// area already starts below it, so they get no extra clearance.
+- (void)updatePanelTopOffset {
     BOOL embeddedInTab = self.folderType == YTMUFolderRoot &&
         self.parentViewController != nil &&
         self.parentViewController != (UIViewController *)self.navigationController;
-    if (self.hostNavigationBar && embeddedInTab) {
-        CGRect navFrame = [self.view convertRect:self.hostNavigationBar.bounds
-                                        fromView:self.hostNavigationBar];
-        extraTop = MAX(0, CGRectGetMaxY(navFrame) - self.view.safeAreaInsets.top);
-    }
-    if (fabs(self.tableTopConstraint.constant - extraTop) > 0.5) {
-        self.tableTopConstraint.constant = extraTop;
-    }
-    // Header is built once with the width at build time; keep it matched
-    // to the table on rotation / split-screen so search and buttons
-    // never clip off the side.
-    UIView *header = self.tableView.tableHeaderView;
-    CGFloat width = self.tableView.bounds.size.width;
-    if (header && width > 0 && fabs(header.frame.size.width - width) > 0.5) {
-        CGRect frame = header.frame;
-        frame.size.width = width;
-        header.frame = frame;
-        self.tableView.tableHeaderView = header;
+    CGFloat offset = embeddedInTab ? 72 : 0;
+    if (fabs(self.panelTopConstraint.constant - offset) > 0.5) {
+        self.panelTopConstraint.constant = offset;
     }
 }
 
@@ -329,11 +276,24 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 }
 
 - (void)buildHeader {
-    if (self.tableView.tableHeaderView) {
+    if (self.headerPanel) {
         [self updateSizeLabel];
         return;
     }
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 118)];
+    UIView *header = [[UIView alloc] init];
+    header.translatesAutoresizingMaskIntoConstraints = NO;
+    header.backgroundColor = self.tableView.backgroundColor;
+    self.headerPanel = header;
+    [self.view addSubview:header];
+    self.panelTopConstraint =
+        [header.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor];
+    [NSLayoutConstraint activateConstraints:@[
+        self.panelTopConstraint,
+        [header.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [header.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [header.heightAnchor constraintEqualToConstant:118],
+    ]];
+    [self updatePanelTopOffset];
     UISearchBar *search = [[UISearchBar alloc] init];
     search.placeholder = LOC(@"SEARCH_DOWNLOADS");
     search.text = self.searchText;
@@ -405,7 +365,6 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
         [sizeLabel.topAnchor constraintEqualToAnchor:playAll.bottomAnchor constant:6],
         [sizeLabel.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
     ]];
-    self.tableView.tableHeaderView = header;
     [self updateSizeLabel];
 }
 
@@ -925,7 +884,7 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
 
 - (void)shareFile:(NSString *)fileName {
     NSURL *audioURL = [[self downloadsFolderURL] URLByAppendingPathComponent:fileName];
-    [self activityControllerWithObjects:@[audioURL] sender:self.tableView.tableHeaderView];
+    [self activityControllerWithObjects:@[audioURL] sender:self.headerPanel];
 }
 
 - (void)renameFile:(NSString *)fileName {
@@ -1075,7 +1034,7 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     NSPredicate *predicate = [NSPredicate predicateWithFormat:
         @"pathExtension.lowercaseString == 'm4a' || pathExtension.lowercaseString == 'mp3'"];
     files = [files filteredArrayUsingPredicate:predicate];
-    [self activityControllerWithObjects:files sender:self.tableView.tableHeaderView];
+    [self activityControllerWithObjects:files sender:self.headerPanel];
 }
 
 - (void)removeAll {
