@@ -5,6 +5,8 @@
 // the array retains queued downloaders until their turn. Main thread only.
 static NSMutableArray<NSDictionary *> *YTMUDownloadQueue;
 static BOOL YTMUDownloadBusy;
+static NSUInteger YTMUDownloadJobCounter;
+static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
 
 @interface FFMpegDownloader ()
 - (void)runDownload:(NSString *)audioURL;
@@ -14,6 +16,8 @@ static BOOL YTMUDownloadBusy;
 @implementation FFMpegDownloader {
 
     Statistics *statistics;
+    NSUInteger jobID;
+    BOOL finished;
 
 }
 
@@ -30,8 +34,7 @@ static BOOL YTMUDownloadBusy;
     // Re-tapping the same track must not queue it twice.
     for (NSDictionary *job in YTMUDownloadQueue) {
         FFMpegDownloader *queued = job[@"downloader"];
-        if ((self.tempName.length > 0 && [queued.tempName isEqualToString:self.tempName]) ||
-            (self.mediaName.length > 0 && [queued.mediaName isEqualToString:self.mediaName])) return;
+        if (self.tempName.length > 0 && [queued.tempName isEqualToString:self.tempName]) return;
     }
     [YTMUDownloadQueue addObject:@{@"downloader": self, @"url": audioURL}];
     if (YTMUDownloadBusy) {
@@ -47,6 +50,10 @@ static BOOL YTMUDownloadBusy;
 // Called on the main thread exactly once per finished/cancelled/failed job.
 - (void)finishDownload {
     if (YTMUDownloadQueue.firstObject[@"downloader"] != self) return;
+    // MobileFFmpeg delegates are global and not retained: never leave them
+    // pointing at a downloader that is about to be released.
+    [MobileFFmpegConfig setLogDelegate:nil];
+    [MobileFFmpegConfig setStatisticsDelegate:nil];
     [YTMUDownloadQueue removeObjectAtIndex:0];
     NSDictionary *next = YTMUDownloadQueue.firstObject;
     if (next) {
@@ -58,10 +65,11 @@ static BOOL YTMUDownloadBusy;
 
 - (void)runDownload:(NSString *)audioURL {
     statistics = nil;
+    finished = NO;
+    jobID = ++YTMUDownloadJobCounter;
+    YTMUDownloadCurrentJob = jobID;
     [MobileFFmpegConfig resetStatistics];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self setActive];
-    });
+    [self setActive]; // synchronously: async left delegates on the previous job
 
     if (!self.hud) self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
     self.hud.mode = MBProgressHUDModeAnnularDeterminate;
@@ -80,12 +88,24 @@ static BOOL YTMUDownloadBusy;
 
     [MobileFFmpegConfig setLogDelegate:self];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        int returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:@"-i %@ -c copy %@", audioURL, destinationURL]];
+        NSString *quotedURL = [audioURL stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+        NSString *quotedPath = [destinationURL.path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+        int returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:@"-i '%@' -c copy '%@'", quotedURL, quotedPath]];
         dispatch_async(dispatch_get_main_queue(), ^{
+            self->finished = YES;
             if (returnCode == RETURN_CODE_SUCCESS) {
                 [self.hud hideAnimated:YES];
-                [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+                // Keep the previous file until the new one is in place.
+                NSURL *backupURL = [outputURL URLByAppendingPathExtension:@"bak"];
+                [[NSFileManager defaultManager] removeItemAtURL:backupURL error:nil];
+                BOOL hadPrevious = [[NSFileManager defaultManager] fileExistsAtPath:outputURL.path];
+                if (hadPrevious) [[NSFileManager defaultManager] moveItemAtURL:outputURL toURL:backupURL error:nil];
                 BOOL isMoved = [[NSFileManager defaultManager] moveItemAtURL:destinationURL toURL:outputURL error:nil];
+                if (isMoved) {
+                    [[NSFileManager defaultManager] removeItemAtURL:backupURL error:nil];
+                } else if (hadPrevious) {
+                    [[NSFileManager defaultManager] moveItemAtURL:backupURL toURL:outputURL error:nil];
+                }
 
                 if (isMoved) {
                     [[NSNotificationCenter defaultCenter] postNotificationName:@"ReloadDataNotification" object:nil];
@@ -99,6 +119,13 @@ static BOOL YTMUDownloadBusy;
                     self.hud.customView = checkmarkImageView;
 
                     [self.hud hideAnimated:YES afterDelay:YTMUDownloadQueue.count > 1 ? 1.0 : 3.0];
+                } else {
+                    self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
+                    self.hud.mode = MBProgressHUDModeCustomView;
+                    [self.hud.button setTitle:nil forState:UIControlStateNormal];
+                    self.hud.label.text = LOC(@"OOPS");
+                    self.hud.customView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:@"xmark"]];
+                    [self.hud hideAnimated:YES afterDelay:3.0];
                 }
             } else if (returnCode == RETURN_CODE_CANCEL) {
                 [self.hud hideAnimated:YES];
@@ -107,6 +134,7 @@ static BOOL YTMUDownloadBusy;
             } else {
                 if (self.hud && self.hud.mode == MBProgressHUDModeAnnularDeterminate) {
                     self.hud.mode = MBProgressHUDModeCustomView;
+                    [self.hud.button setTitle:nil forState:UIControlStateNormal];
                     self.hud.label.text = LOC(@"OOPS");
                     self.hud.label.numberOfLines = 0;
 
@@ -180,8 +208,11 @@ static BOOL YTMUDownloadBusy;
 }
 
 - (void)cancelDownloading:(UIButton *)sender {
+    if (finished || YTMUDownloadQueue.firstObject[@"downloader"] != self) return;
+    NSUInteger job = jobID;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [MobileFFmpeg cancel];
+        // Global cancel must not land on the next queued job.
+        if (YTMUDownloadCurrentJob == job) [MobileFFmpeg cancel];
     });
 }
 
@@ -198,9 +229,9 @@ static BOOL YTMUDownloadBusy;
             if (image) UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil);
             self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
             self.hud.mode = MBProgressHUDModeCustomView;
-            self.hud.label.text = LOC(@"SAVED_TO_PHOTOS");
+            self.hud.label.text = image ? LOC(@"SAVED_TO_PHOTOS") : LOC(@"OOPS");
 
-            UIImageView *checkmarkImageView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:@"checkmark"]];
+            UIImageView *checkmarkImageView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:image ? @"checkmark" : @"xmark"]];
             checkmarkImageView.contentMode = UIViewContentModeScaleAspectFit;
             self.hud.customView = checkmarkImageView;
 
