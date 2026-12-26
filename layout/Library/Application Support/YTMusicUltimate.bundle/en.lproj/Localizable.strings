@@ -205,3 +205,13 @@
 "RESET_SETTINGS_CONFIRM" = "Reset all YTMusicUltimate settings to defaults?";
 "OFFLINE_BANNER" = "No connection. Your downloads are available offline";
 "OPEN_DOWNLOADS" = "Open downloads";
+"DOWNLOAD" = "Download";
+"DOWNLOAD_PLAYLIST" = "Download playlist";
+"DOWNLOAD_ALBUM" = "Download album";
+"LOADING_TRACKS" = "Loading tracks…";
+"DOWNLOAD_TRACKS_CONFIRM" = "Download %lu tracks?";
+"DOWNLOAD_TRACKS_SKIPPED" = "%lu already downloaded or queued, will be skipped";
+"PLAYLIST_ALL_DOWNLOADED" = "All tracks are already downloaded or queued";
+"PLAYLIST_LOAD_FAILED" = "Could not load the track list. Private or region-locked playlists cannot be downloaded this way";
+"PLAYLIST_EMPTY" = "No tracks found in this playlist";
+"DOWNLOAD_BATCH_SUMMARY" = "Downloaded: %lu · Skipped: %lu · Failed: %lu";

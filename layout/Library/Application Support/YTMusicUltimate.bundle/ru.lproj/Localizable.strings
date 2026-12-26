@@ -206,3 +206,13 @@
 "RESET_SETTINGS_CONFIRM" = "Сбросить все настройки YTMusicUltimate к значениям по умолчанию?";
 "OFFLINE_BANNER" = "Нет соединения. Скачанное доступно офлайн";
 "OPEN_DOWNLOADS" = "Открыть скачанное";
+"DOWNLOAD" = "Скачать";
+"DOWNLOAD_PLAYLIST" = "Скачать плейлист";
+"DOWNLOAD_ALBUM" = "Скачать альбом";
+"LOADING_TRACKS" = "Загружаю треки…";
+"DOWNLOAD_TRACKS_CONFIRM" = "Скачать треков: %lu?";
+"DOWNLOAD_TRACKS_SKIPPED" = "Уже скачано или в очереди: %lu, будут пропущены";
+"PLAYLIST_ALL_DOWNLOADED" = "Все треки уже скачаны или стоят в очереди";
+"PLAYLIST_LOAD_FAILED" = "Не удалось загрузить список треков. Приватные и недоступные в регионе плейлисты так не скачать";
+"PLAYLIST_EMPTY" = "В этом плейлисте треков не нашлось";
+"DOWNLOAD_BATCH_SUMMARY" = "Скачано: %lu · Пропущено: %lu · Ошибок: %lu";
