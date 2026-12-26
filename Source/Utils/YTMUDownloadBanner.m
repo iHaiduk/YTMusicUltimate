@@ -12,7 +12,6 @@
 @property (nonatomic, copy) NSString *currentJobID;
 @property (nonatomic, copy) NSString *dismissedJobID;
 @property (nonatomic, copy) void (^cancelHandler)(void);
-@property (nonatomic, strong) NSTimer *autoHideTimer;
 @property (nonatomic) NSUInteger visibilityGeneration;
 @property (nonatomic, copy) NSString *terminalJobID;
 @property (nonatomic) NSTimeInterval terminalAt;
@@ -83,6 +82,7 @@
     self.cancelButton.translatesAutoresizingMaskIntoConstraints = NO;
     [view addSubview:self.cancelButton];
 
+    [view.heightAnchor constraintEqualToConstant:60].active = YES;
     [NSLayoutConstraint activateConstraints:@[
         [self.iconView.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:12],
         [self.iconView.centerYAnchor constraintEqualToAnchor:view.centerYAnchor],
@@ -106,9 +106,11 @@
 
     UISwipeGestureRecognizer *swipeDown = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(dismissBySwipe)];
     swipeDown.direction = UISwipeGestureRecognizerDirectionDown;
+    swipeDown.delegate = self;
     [view addGestureRecognizer:swipeDown];
     UISwipeGestureRecognizer *swipeSide = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(dismissBySwipe)];
     swipeSide.direction = UISwipeGestureRecognizerDirectionLeft | UISwipeGestureRecognizerDirectionRight;
+    swipeSide.delegate = self;
     [view addGestureRecognizer:swipeSide];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(bannerTapped)];
     tap.delegate = self;
@@ -132,11 +134,13 @@
             [self.bannerView.leadingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.leadingAnchor constant:12],
             [self.bannerView.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-12],
             [self.bannerView.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-118],
-            [self.bannerView.heightAnchor constraintEqualToConstant:60],
+            [view.heightAnchor constraintEqualToConstant:60],
         ]];
     }
-    if (!self.bannerView.hidden && self.bannerView.superview == window) return;
     [window bringSubviewToFront:self.bannerView];
+    if (!self.bannerView.hidden && self.bannerView.superview == window &&
+        self.bannerView.alpha > 0.99) return;
+    [self.bannerView.layer removeAllAnimations];
     self.visibilityGeneration++;
     self.bannerView.hidden = NO;
     self.bannerView.alpha = 0;
@@ -145,6 +149,13 @@
         self.bannerView.alpha = 1;
         self.bannerView.transform = CGAffineTransformIdentity;
     }];
+}
+
+- (void)noteDownloadStartedForJobID:(NSString *)jobID {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([jobID isEqualToString:self.terminalJobID]) self.terminalJobID = nil;
+        if ([jobID isEqualToString:self.dismissedJobID]) self.dismissedJobID = nil;
+    });
 }
 
 - (void)showProgressForJobID:(NSString *)jobID
@@ -161,7 +172,6 @@
         if ([jobID isEqualToString:self.terminalJobID] &&
             [NSDate timeIntervalSinceReferenceDate] - self.terminalAt < 10) return;
         self.visibilityGeneration++; // supersedes any pending auto-hide
-        [self.autoHideTimer invalidate];
         self.currentJobID = jobID;
         self.cancelHandler = cancelHandler;
         [self attach];
@@ -195,7 +205,6 @@
         self.subtitleLabel.text = title.length > 0 ? message : nil;
         self.progressView.hidden = YES;
         self.cancelButton.hidden = YES;
-        [self.autoHideTimer invalidate];
         NSUInteger generation = self.visibilityGeneration;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
@@ -217,7 +226,6 @@
 
 - (void)hide {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self.autoHideTimer invalidate];
         if (!self.bannerView || self.bannerView.hidden) return;
         NSUInteger generation = ++self.visibilityGeneration;
         [UIView animateWithDuration:0.2 animations:^{
@@ -238,7 +246,9 @@
 
 - (void)dismissBySwipe {
     // Hide for this job only; download keeps running in the queue.
-    self.dismissedJobID = self.currentJobID;
+    // A terminal (done/error) banner has no cancel handler: swiping
+    // it must not suppress the next download of the same track.
+    if (self.cancelHandler) self.dismissedJobID = self.currentJobID;
     [self hide];
 }
 

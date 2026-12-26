@@ -16,6 +16,11 @@
                   queueCount:(NSUInteger)queueCount
                cancelHandler:(void (^)(void))cancelHandler;
 
+// A genuinely new download of a track: clears terminal/dismissed
+// state for its ID so progress shows immediately, while late ticks
+// from the previous run stay suppressed.
+- (void)noteDownloadStartedForJobID:(NSString *)jobID;
+
 - (void)showDoneForJobID:(NSString *)jobID title:(NSString *)title;
 - (void)showErrorForJobID:(NSString *)jobID title:(NSString *)title message:(NSString *)message;
 - (void)hide;

@@ -36,6 +36,7 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
 
 - (void)downloadAudio:(NSString *)audioURL {
     if (audioURL.length == 0) return;
+    [[YTMUDownloadBanner sharedBanner] noteDownloadStartedForJobID:self.tempName ?: self.mediaName];
     // Background download is on unless explicitly turned off: the
     // system transfers HLS segments, so locking the screen or leaving
     // the app no longer freezes the download. The manager falls back
@@ -224,6 +225,7 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
 
 - (void)downloadImage:(NSURL *)link {
     if (!link) return;
+    [[YTMUDownloadBanner sharedBanner] noteDownloadStartedForJobID:@"cover"];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSData *imageData = [NSData dataWithContentsOfURL:link];
         UIImage *image = [UIImage imageWithData:imageData];
