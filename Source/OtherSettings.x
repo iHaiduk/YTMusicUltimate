@@ -2,6 +2,7 @@
 #import "Headers/YTIPivotBarRenderer.h"
 #import "Headers/YTMWatchViewController.h"
 #import "Headers/YTPivotBarViewController.h"
+#import "Headers/YTMToastController.h"
 #import "Headers/YTPlayabilityResolutionUserActionUIController.h"
 
 @interface YTPlayabilityResolutionUserActionUIControllerImpl : NSObject
