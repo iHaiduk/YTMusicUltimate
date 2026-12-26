@@ -237,13 +237,24 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     [self refreshAudioFiles];
     [self buildHeader];
     [self.tableView reloadData];
+    // Apply the top-bar offset before the screen is seen, not on the
+    // first scroll: force a layout pass while parent/window are known.
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+}
+
+- (BOOL)isViewVisibleInHierarchy:(UIView *)view {
+    for (UIView *current = view; current; current = current.superview) {
+        if (current.hidden || current.alpha < 0.01) return NO;
+    }
+    return view.window != nil;
 }
 
 - (UIView *)findHostNavigationBarInView:(UIView *)view depth:(NSInteger)depth {
-    if (!view || depth > 8) return nil;
+    if (!view || depth > 16) return nil;
     Class navClass = NSClassFromString(@"YTMNavigationBarView");
-    if (navClass && [view isKindOfClass:navClass] && !view.hidden &&
-        view.bounds.size.height > 0) {
+    if (navClass && [view isKindOfClass:navClass] &&
+        view.bounds.size.height > 0 && [self isViewVisibleInHierarchy:view]) {
         return view;
     }
     for (UIView *subview in view.subviews) {
@@ -259,15 +270,24 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
     // guaranteed to be inside the safe area. Measure where it actually
     // ends and start the table below it so the search/settings header
     // is never covered, whatever the host layout does.
-    if (!self.hostNavigationBar.window) {
+    if (![self isViewVisibleInHierarchy:self.hostNavigationBar]) {
+        // Prefer the host browse controller's own subtree; a window-wide
+        // search can cache another tab's top bar with a different frame.
         self.hostNavigationBar =
+            [self findHostNavigationBarInView:self.parentViewController.view depth:0] ?:
             [self findHostNavigationBarInView:self.view.window depth:0];
     }
     CGFloat extraTop = 0;
     // Only the tab-embedded root sits under the host top bar; pushed
     // folders and modal presentations have their own navigation bar.
-    BOOL embeddedInTab = !self.presentingViewController &&
-        self.navigationController.viewControllers.count <= 1;
+    // Embedded means our parent is the host browse controller, not a
+    // navigation controller. Do not test the navigation stack depth:
+    // the browse controller itself sits in a stack deeper than one, so
+    // a count check never applied the offset and the search row stayed
+    // under the top bar until the user pulled the content down.
+    BOOL embeddedInTab = self.folderType == YTMUFolderRoot &&
+        self.parentViewController != nil &&
+        self.parentViewController != (UIViewController *)self.navigationController;
     if (self.hostNavigationBar && embeddedInTab) {
         CGRect navFrame = [self.view convertRect:self.hostNavigationBar.bounds
                                         fromView:self.hostNavigationBar];
