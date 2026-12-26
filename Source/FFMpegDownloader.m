@@ -36,6 +36,27 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
 
 - (void)downloadAudio:(NSString *)audioURL {
     if (audioURL.length == 0) return;
+    // Already downloaded: never silently re-download/overwrite.
+    NSURL *documentsURL = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
+                                                                   inDomains:NSUserDomainMask] lastObject];
+    NSURL *existingURL = [documentsURL URLByAppendingPathComponent:
+                          [NSString stringWithFormat:@"YTMusicUltimate/%@.m4a", self.mediaName]];
+    if (self.mediaName.length > 0 &&
+        [[NSFileManager defaultManager] fileExistsAtPath:existingURL.path]) {
+        [[YTMUDownloadBanner sharedBanner] showDoneForJobID:self.tempName ?: self.mediaName
+                                                      title:LOC(@"ALREADY_DOWNLOADED")];
+        return;
+    }
+    NSNumber *freeBytes = nil;
+    [documentsURL getResourceValue:&freeBytes
+                            forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil];
+    long long needed = (long long)MAX(self.duration, 0) * 40000 + 50LL * 1024 * 1024;
+    if (freeBytes && freeBytes.longLongValue < needed) {
+        [[YTMUDownloadBanner sharedBanner] showErrorForJobID:self.tempName ?: self.mediaName
+                                                       title:self.mediaName
+                                                     message:LOC(@"NO_SPACE")];
+        return;
+    }
     [[YTMUDownloadBanner sharedBanner] noteDownloadStartedForJobID:self.tempName ?: self.mediaName];
     // Background download is on unless explicitly turned off: the
     // system transfers HLS segments, so locking the screen or leaving
@@ -53,6 +74,9 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
                  playlistURL:audioURL
                        title:self.trackTitle
                       artist:self.trackArtist
+                       album:self.trackAlbum
+                        year:self.trackYear
+                 trackNumber:self.trackNumber
                        owner:self
                     fallback:^{
                         self.backgroundJobID = nil;
@@ -127,7 +151,7 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSString *quotedURL = [audioURL stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
         NSString *quotedPath = [destinationURL.path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
-        NSString *metadata = YTMUFFmpegMetadataArguments(self.trackTitle, self.trackArtist, nil);
+        NSString *metadata = YTMUFFmpegMetadataArgumentsEx(self.trackTitle, self.trackArtist, self.trackAlbum, self.trackYear, self.trackNumber);
         NSURL *coverURL = nil;
         if (self.artworkData.length > 0) {
             coverURL = [destinationURL URLByAppendingPathExtension:@"cover.jpg"];
@@ -174,7 +198,7 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
 
                 [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
             } else {
-                [[YTMUDownloadBanner sharedBanner] showErrorForJobID:self.tempName ?: self.mediaName title:self.mediaName message:nil];
+                [[YTMUDownloadBanner sharedBanner] showErrorForJobID:self.tempName ?: self.mediaName title:self.mediaName message:LOC(@"DOWNLOAD_ERROR_NETWORK")];
                 [UIPasteboard generalPasteboard].string = [NSString stringWithFormat:@"Command execution failed with rc=%d and output=%@.\n", returnCode, [MobileFFmpegConfig getLastCommandOutput]];
                 [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
             }

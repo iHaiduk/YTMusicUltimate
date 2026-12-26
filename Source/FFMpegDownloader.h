@@ -9,6 +9,9 @@
 @interface FFMpegDownloader : NSObject <LogDelegate, StatisticsDelegate>
 @property (nonatomic, strong) NSString *trackTitle;
 @property (nonatomic, strong) NSString *trackArtist;
+@property (nonatomic, strong) NSString *trackAlbum;
+@property (nonatomic) NSInteger trackYear;
+@property (nonatomic) NSInteger trackNumber;
 @property (nonatomic, strong) NSData *artworkData;
 @property (nonatomic, strong) NSString *tempName;
 @property (nonatomic, strong) NSString *mediaName;

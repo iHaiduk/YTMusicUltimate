@@ -24,6 +24,24 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
     return nil;
 }
 
+// Best-effort album/year/track extraction. The player response does
+// not document these in our headers, so probe the known shapes with
+// KVC inside @try: microformat publish date gives the year; album and
+// track number appear on some responses/queue items. Anything missing
+// stays empty and the file simply has no album, like before.
+static id YTMUProbe(id object, NSString *key) {
+    if (!object || [object isKindOfClass:[NSNull class]]) return nil;
+    @try { return [object valueForKey:key]; } @catch (NSException *e) { return nil; }
+}
+static NSString *YTMUProbeString(id object, NSArray<NSString *> *keys) {
+    for (NSString *key in keys) {
+        id value = YTMUProbe(object, key);
+        if ([value isKindOfClass:[NSString class]] && [value length] > 0) return value;
+        if ([value isKindOfClass:[NSNumber class]]) return [value stringValue];
+    }
+    return nil;
+}
+
 @interface ELMTouchCommandPropertiesHandler : NSObject
 - (void)downloadAudio:(YTPlayerViewController *)playerResponse;
 - (NSString *)getURLFromManifest:(NSURL *)manifest;
@@ -97,6 +115,22 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
     ffmpeg.mediaName = [NSString stringWithFormat:@"%@ - %@", author, title];
     ffmpeg.trackTitle = title;
     ffmpeg.trackArtist = author;
+    id playerData = playerResponse.playerData;
+    id videoDetails = YTMUProbe(playerData, @"videoDetails");
+    id microformat = YTMUProbe(playerData, @"microformat");
+    id microRenderer = YTMUProbe(microformat, @"playerMicroformatRenderer") ?: microformat;
+    ffmpeg.trackAlbum = YTMUProbeString(videoDetails, @[@"album", @"albumName", @"albumTitle"])
+        ?: YTMUProbeString(microRenderer, @[@"album", @"albumName"]);
+    NSString *dateString = YTMUProbeString(microRenderer,
+        @[@"publishDate", @"uploadDate", @"releaseDate", @"datePublished"])
+        ?: YTMUProbeString(videoDetails, @[@"publishDate", @"uploadDate", @"releaseDate"]);
+    if (dateString.length >= 4) {
+        NSInteger year = [[dateString substringToIndex:4] integerValue];
+        if (year >= 1900 && year <= 2100) ffmpeg.trackYear = year;
+    }
+    NSString *trackString = YTMUProbeString(videoDetails,
+        @[@"trackNumber", @"trackIndex", @"indexInAlbum"]);
+    if (trackString) ffmpeg.trackNumber = trackString.integerValue;
     ffmpeg.duration = round(playerVC.currentVideoTotalMediaTime);
 
     NSMutableArray *thumbnailsArray = playerResponse.playerData.videoDetails.thumbnail.thumbnailsArray;
@@ -189,3 +223,53 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
 %ctor {
     if (!YTMUAllPrefs()[@"backgroundDownload"]) YTMUSetObject(@(1), @"backgroundDownload");
 }
+
+// "Already downloaded" indicator: a small pill in Now Playing when the
+// current track's file is already in the library, so the user sees
+// the state before tapping download (the tap itself also no-ops with
+// a banner, see FFMpegDownloader).
+%hook YTMNowPlayingViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    if (!YTMU(@"downloadAudio")) return;
+    UILabel *pill = [self.view viewWithTag:0x59544D55];
+    if (!pill) {
+        pill = [[UILabel alloc] init];
+        pill.tag = 0x59544D55;
+        pill.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+        pill.textColor = [UIColor whiteColor];
+        pill.backgroundColor = [[UIColor systemGreenColor] colorWithAlphaComponent:0.85];
+        pill.layer.cornerRadius = 12;
+        pill.layer.masksToBounds = YES;
+        pill.textAlignment = NSTextAlignmentCenter;
+        pill.translatesAutoresizingMaskIntoConstraints = NO;
+        pill.userInteractionEnabled = NO;
+        [self.view addSubview:pill];
+        [NSLayoutConstraint activateConstraints:@[
+            [pill.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
+            [pill.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+            [pill.heightAnchor constraintEqualToConstant:24],
+            [pill.widthAnchor constraintGreaterThanOrEqualToConstant:120],
+        ]];
+    }
+    pill.text = [NSString stringWithFormat:@"  \u2713 %@  ", LOC(@"ALREADY_DOWNLOADED")];
+    BOOL downloaded = NO;
+    @try {
+        YTMWatchViewController *watchVC = (YTMWatchViewController *)self.parentViewController;
+        YTPlayerResponse *response = YTMUPlayerResponse(watchVC.playerViewController);
+        NSString *title = [response.playerData.videoDetails.title
+                           stringByReplacingOccurrencesOfString:@"/" withString:@""];
+        NSString *author = [response.playerData.videoDetails.author
+                            stringByReplacingOccurrencesOfString:@"/" withString:@""];
+        if (title.length > 0 && author.length > 0) {
+            NSURL *documentsURL = [[[NSFileManager defaultManager]
+                URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
+            NSURL *fileURL = [documentsURL URLByAppendingPathComponent:
+                [NSString stringWithFormat:@"YTMusicUltimate/%@ - %@.m4a", author, title]];
+            downloaded = [[NSFileManager defaultManager] fileExistsAtPath:fileURL.path];
+        }
+    } @catch (NSException *e) {}
+    pill.hidden = !downloaded;
+    if (!pill.hidden) [self.view bringSubviewToFront:pill];
+}
+%end

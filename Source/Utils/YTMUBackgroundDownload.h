@@ -23,6 +23,13 @@ extern NSLock *YTMUFFmpegLock(void);
 // nothing is known). Values are shell-escaped for the single-quoted
 // MobileFFmpeg command line.
 extern NSString *YTMUFFmpegMetadataArguments(NSString *title, NSString *artist, NSString *album);
+extern NSString *YTMUFFmpegMetadataArgumentsEx(NSString *title, NSString *artist, NSString *album,
+                                               NSInteger year, NSInteger trackNumber);
+
+// Posted (main queue) whenever the download queue changes: enqueue,
+// progress, pause/resume, failure, completion. The queue screen and
+// the downloads library refresh from -queueSnapshot.
+extern NSString *const YTMUDownloadQueueChangedNotification;
 
 @interface YTMUBackgroundDownloadManager : NSObject
 
@@ -38,10 +45,21 @@ extern NSString *YTMUFFmpegMetadataArguments(NSString *title, NSString *artist, 
              playlistURL:(NSString *)playlistURL
                    title:(NSString *)title
                   artist:(NSString *)artist
+                   album:(NSString *)album
+                    year:(NSInteger)year
+             trackNumber:(NSInteger)trackNumber
                    owner:(id)owner
                 fallback:(void (^)(void))fallback;
 
 - (void)cancelJobWithID:(NSString *)jobID;
+
+// Queue screen support. Snapshot entries: id, mediaName, title, artist,
+// status (pending/preparing/downloading/muxing/ready/failed), progress
+// (0..1), errorReason (network/expired/space/mux, failed only).
+- (NSArray<NSDictionary *> *)queueSnapshot;
+- (BOOL)isQueuePaused;
+- (void)setQueuePaused:(BOOL)paused;
+- (void)retryJobWithID:(NSString *)jobID;
 
 // Reattach to the background session, recreate missing segment tasks and
 // remux anything that finished downloading while we were gone. Safe to
