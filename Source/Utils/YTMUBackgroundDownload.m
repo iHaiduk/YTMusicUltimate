@@ -263,9 +263,15 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             if (fallback) fallback();
             return;
         }
-        if ([self jobWithID:jobID]) { // already queued: dedup
+        NSMutableDictionary *existing = [self jobWithID:jobID];
+        if (existing) { // already queued: dedup; failed: re-tap = retry
             if (owner) self.owners[jobID] = owner;
-            [self updateBannerForJob:[self jobWithID:jobID]];
+            if ([existing[@"status"] isEqualToString:@"failed"]) {
+                existing[@"playlistURL"] = playlistURL; // fresh signed URL
+                [self retryJobWithID:jobID];
+            } else {
+                [self updateBannerForJob:existing];
+            }
             return;
         }
         // Free-space guard: best audio is ~256 kbps; require the
