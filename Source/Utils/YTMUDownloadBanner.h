@@ -22,6 +22,11 @@
 - (void)noteDownloadStartedForJobID:(NSString *)jobID;
 
 - (void)showDoneForJobID:(NSString *)jobID title:(NSString *)title;
+// Terminal banner with a custom message (playlist batch summary).
+- (void)showSummaryForJobID:(NSString *)jobID
+                      title:(NSString *)title
+                    message:(NSString *)message
+                    success:(BOOL)success;
 - (void)showErrorForJobID:(NSString *)jobID title:(NSString *)title message:(NSString *)message;
 - (void)hide;
 

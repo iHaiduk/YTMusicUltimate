@@ -1,4 +1,5 @@
 #import "YTMUBackgroundDownload.h"
+#import "YTMUPlaylistDownload.h"
 #import "YTMUPrefs.h"
 #import "YTMUDownloadBanner.h"
 #import "../Headers/Localization.h"
@@ -9,6 +10,8 @@
 
 static NSString *const YTMUBackgroundSessionID = @"com.ytmusicultimate.background-downloads";
 NSString *const YTMUDownloadQueueChangedNotification = @"YTMUDownloadQueueChanged";
+NSString *const YTMUDownloadJobFinishedNotification = @"YTMUDownloadJobFinished";
+NSString *const YTMUDownloadJobRetriedNotification = @"YTMUDownloadJobRetried";
 
 NSLock *YTMUFFmpegLock(void) {
     static NSLock *lock;
@@ -66,6 +69,8 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 @property (nonatomic, strong) NSMutableSet<NSString *> *preparing;
 @property (nonatomic) BOOL queuePaused;
 - (void)updateBannerForJob:(NSDictionary *)job;
+- (void)postJobFinished:(NSDictionary *)job result:(NSString *)result;
+- (BOOL)isBatchJob:(NSDictionary *)job;
 @end
 
 @implementation YTMUBackgroundDownloadManager
@@ -268,6 +273,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             if (owner) self.owners[jobID] = owner;
             if ([existing[@"status"] isEqualToString:@"failed"]) {
                 existing[@"playlistURL"] = playlistURL; // fresh signed URL
+                existing[@"freshPlaylistURL"] = @YES;
                 [self retryJobWithID:jobID];
             } else {
                 [self updateBannerForJob:existing];
@@ -315,6 +321,121 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
     });
 }
 
+- (BOOL)isBatchJob:(NSDictionary *)job {
+    return [job[@"batchID"] length] > 0;
+}
+
+- (void)postJobFinished:(NSDictionary *)job result:(NSString *)result {
+    if (![self isBatchJob:job]) return;
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:YTMUDownloadJobFinishedNotification object:nil
+                    userInfo:@{@"jobID": job[@"id"] ?: @"",
+                               @"batchID": job[@"batchID"] ?: @"",
+                               @"batchTitle": job[@"batchTitle"] ?: @"",
+                               @"result": result ?: @"failed"}];
+}
+
+- (void)enqueueDeferredJobWithID:(NSString *)jobID
+                       mediaName:(NSString *)mediaName
+                        duration:(NSInteger)duration
+                         videoID:(NSString *)videoID
+                      artworkURL:(NSString *)artworkURL
+                           title:(NSString *)title
+                          artist:(NSString *)artist
+                           album:(NSString *)album
+                            year:(NSInteger)year
+                     trackNumber:(NSInteger)trackNumber
+                         batchID:(NSString *)batchID
+                      batchTitle:(NSString *)batchTitle
+                      batchIndex:(NSUInteger)batchIndex
+                      batchTotal:(NSUInteger)batchTotal {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (jobID.length == 0 || videoID.length == 0) return;
+        NSMutableDictionary *existing = [self jobWithID:jobID];
+        if (existing) { // dedup; a failed job re-queued = retry fresh
+            if ([existing[@"batchID"] length] > 0 &&
+                ![existing[@"batchID"] isEqualToString:batchID ?: @""] &&
+                ![existing[@"status"] isEqualToString:@"failed"]) {
+                // Already downloading as part of another batch: never
+                // steal its terminal event from that batch's summary.
+                // Count it as settled for this batch instead.
+                [self postJobFinished:@{@"id": jobID, @"batchID": batchID ?: @"",
+                                        @"batchTitle": batchTitle ?: @""}
+                               result:@"done"];
+                return;
+            }
+            // Adopt the job into this batch so its terminal state is
+            // counted in the batch summary either way. Drop any legacy
+            // fallback: it would leave the batch without a terminal.
+            [self.fallbacks removeObjectForKey:jobID];
+            existing[@"videoID"] = videoID;
+            if ([existing[@"artworkURL"] length] == 0) {
+                existing[@"artworkURL"] = artworkURL ?: @"";
+            }
+            existing[@"batchID"] = batchID ?: @"";
+            existing[@"batchTitle"] = batchTitle ?: @"";
+            existing[@"batchIndex"] = @(batchIndex);
+            existing[@"batchTotal"] = @(batchTotal);
+            if ([existing[@"status"] isEqualToString:@"failed"]) {
+                [self retryJobWithID:jobID];
+            } else {
+                [self saveQueue];
+                [self updateBannerForJob:existing];
+            }
+            return;
+        }
+        NSNumber *freeBytes = nil;
+        [[self folderURL] getResourceValue:&freeBytes
+                                    forKey:NSURLVolumeAvailableCapacityForImportantUsageKey
+                                     error:nil];
+        // The batch as a whole was space-checked before enqueue; keep
+        // only a small per-track headroom here so the last tracks of a
+        // big playlist are not rejected by space their own batch used.
+        long long needed = (long long)MAX(duration, 0) * 40000 + 10LL * 1024 * 1024;
+        if (freeBytes && freeBytes.longLongValue < needed) {
+            if (batchID.length == 0) {
+                [[YTMUDownloadBanner sharedBanner] showErrorForJobID:jobID
+                                                               title:mediaName
+                                                             message:LOC(@"NO_SPACE")];
+            } else {
+                [self postJobFinished:@{@"id": jobID, @"batchID": batchID,
+                                        @"batchTitle": batchTitle ?: @""}
+                               result:@"failed"];
+            }
+            return;
+        }
+        NSMutableDictionary *job = [@{
+            @"id": jobID,
+            @"mediaName": mediaName ?: jobID,
+            @"title": title ?: @"",
+            @"artist": artist ?: @"",
+            @"album": album ?: @"",
+            @"year": @(year),
+            @"trackNumber": @(trackNumber),
+            @"playlistURL": @"",
+            @"videoID": videoID,
+            @"artworkURL": artworkURL ?: @"",
+            @"batchID": batchID ?: @"",
+            @"batchTitle": batchTitle ?: @"",
+            @"batchIndex": @(batchIndex),
+            @"batchTotal": @(batchTotal),
+            @"resolveAttempts": @0,
+            @"duration": @(duration),
+            @"status": @"pending",
+            @"segments": @[],
+            @"ext": @"ts",
+            @"generation": [NSUUID UUID].UUIDString,
+            @"muxRetries": @0,
+            @"prepareRetries": @0,
+        } mutableCopy];
+        [self.jobs addObject:job];
+        [self saveQueue];
+        [self requestNotificationPermissionIfNeeded];
+        [self updateBannerForJob:job];
+        [self processQueue];
+    });
+}
+
 - (void)cancelJobWithID:(NSString *)jobID {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSMutableDictionary *job = [self jobWithID:jobID];
@@ -327,9 +448,13 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             }
         }];
         [[NSFileManager defaultManager] removeItemAtURL:[self partsURLForJob:job] error:nil];
+        BOOL alreadyFailed = [job[@"status"] isEqualToString:@"failed"];
         [self.jobs removeObject:job];
         [self.owners removeObjectForKey:jobID];
         [self.fallbacks removeObjectForKey:jobID];
+        // A failed job was already counted in its batch summary;
+        // cancelling it from the queue screen must not count twice.
+        if (!alreadyFailed) [self postJobFinished:job result:@"cancelled"];
         [self saveQueue];
         [self processQueue];
     });
@@ -397,11 +522,103 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
     }
 }
 
+// Cover sidecar next to the target file; muxJob embeds it when present.
+// Fire-and-forget: a slow cover must never block the download itself.
+- (void)fetchArtworkForJob:(NSDictionary *)job {
+    NSString *artworkURL = job[@"artworkURL"];
+    if (artworkURL.length == 0) return;
+    NSURL *coverURL = [[self folderURL] URLByAppendingPathComponent:
+                       [NSString stringWithFormat:@"%@.png", job[@"mediaName"]]];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:coverURL.path]) return;
+    NSURL *url = [NSURL URLWithString:artworkURL];
+    if (!url) return;
+    [[[NSURLSession sharedSession] dataTaskWithURL:url
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+            ? [(NSHTTPURLResponse *)response statusCode] : 0;
+        if (data.length > 0 && status >= 200 && status < 300) {
+            [data writeToURL:coverURL atomically:YES];
+        }
+    }] resume];
+}
+
 - (void)prepareJob:(NSMutableDictionary *)job {
     if ([self.preparing containsObject:job[@"id"]]) return;
     [self.preparing addObject:job[@"id"]];
     job[@"status"] = @"preparing";
     [self saveQueue];
+    [self updateBannerForJob:job];
+    [self fetchArtworkForJob:job];
+    if ([job[@"playlistURL"] length] == 0 && [job[@"videoID"] length] > 0) {
+        // Deferred playlist job: resolve a fresh stream URL only now
+        // that its turn came, so queued tracks never hold expiring
+        // signed URLs.
+        job[@"resolveAttempts"] = @([job[@"resolveAttempts"] integerValue] + 1);
+        [self saveQueue];
+        [YTMUPlaylistDownloader resolveAudioURLForVideoID:job[@"videoID"]
+            completion:^(NSString *url, NSDictionary *metadata, NSError *error) {
+            [self.preparing removeObject:job[@"id"]];
+            if (![self.jobs containsObject:job]) return;
+            if (url.length > 0) {
+                job[@"playlistURL"] = url;
+                if (self.queuePaused) {
+                    job[@"status"] = @"pending";
+                    [self saveQueue];
+                    return;
+                }
+                if ([job[@"title"] length] == 0 && [metadata[@"title"] length] > 0) {
+                    job[@"title"] = metadata[@"title"];
+                }
+                if ([job[@"artist"] length] == 0 && [metadata[@"artist"] length] > 0) {
+                    job[@"artist"] = metadata[@"artist"];
+                }
+                if ([job[@"duration"] integerValue] == 0 &&
+                    [metadata[@"duration"] integerValue] > 0) {
+                    job[@"duration"] = metadata[@"duration"];
+                }
+                if ([job[@"artworkURL"] length] == 0 &&
+                    [metadata[@"artworkURL"] length] > 0) {
+                    job[@"artworkURL"] = metadata[@"artworkURL"];
+                    [self fetchArtworkForJob:job];
+                }
+                job[@"status"] = @"pending";
+                [self saveQueue];
+                [self processQueue];
+                return;
+            }
+            if (self.queuePaused) {
+                job[@"status"] = @"pending";
+                [self saveQueue];
+                return;
+            }
+            if ([job[@"prepareRetries"] integerValue] < 5) {
+                job[@"prepareRetries"] = @([job[@"prepareRetries"] integerValue] + 1);
+                job[@"status"] = @"pending";
+                // Rotate behind the rest of the playlist: one bad
+                // track must not stall the whole batch on backoff.
+                [self.jobs removeObject:job];
+                [self.jobs addObject:job];
+                [self saveQueue];
+                NSTimeInterval delay = MIN(60.0, 5.0 * pow(2.0, [job[@"prepareRetries"] doubleValue]));
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ [self processQueue]; });
+                [self processQueue];
+                return;
+            }
+            job[@"status"] = @"failed";
+            job[@"errorReason"] = @"expired";
+            job[@"segments"] = @[];
+            if (![self isBatchJob:job]) {
+                [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"]
+                    title:job[@"mediaName"] message:LOC(@"DOWNLOAD_ERROR_EXPIRED")];
+            }
+            [self postNotificationForJob:job success:NO];
+            [self postJobFinished:job result:@"failed"];
+            [self saveQueue];
+            [self processQueue];
+        }];
+        return;
+    }
     __block UIBackgroundTaskIdentifier bgTask =
         [[UIApplication sharedApplication] beginBackgroundTaskWithName:@"YTMUPrepareDownload"
                                                          expirationHandler:^{
@@ -414,8 +631,19 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         NSString *ext = @"ts";
         BOOL transportError = NO;
         NSURL *playlistURL = [NSURL URLWithString:playlistURLString];
+        // Direct adaptive audio file (resolver fallback): one segment,
+        // the background session downloads it like any other part.
+        NSString *lowerURL = playlistURLString.lowercaseString;
+        if ([lowerURL containsString:@"mime=audio"] ||
+            [@[@"m4a", @"mp4", @"webm"] containsObject:playlistURL.pathExtension.lowercaseString]) {
+            segments = @[playlistURLString];
+            ext = [lowerURL containsString:@"audio%2fwebm"] ||
+                  [lowerURL containsString:@"audio/webm"] ||
+                  [playlistURL.pathExtension.lowercaseString isEqualToString:@"webm"]
+                ? @"webm" : @"m4a";
+        }
         NSData *data = nil;
-        if (playlistURL) {
+        if (!segments && playlistURL) {
             __block NSData *responseData = nil;
             __block NSInteger statusCode = 0;
             __block NSError *requestError = nil;
@@ -478,12 +706,28 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 [job[@"prepareRetries"] integerValue] < 5) {
                 // Offline / transient: stay queued and retry with
                 // backoff instead of losing the job to the legacy path.
+                // Batch jobs rotate behind the playlist meanwhile.
                 job[@"prepareRetries"] = @([job[@"prepareRetries"] integerValue] + 1);
                 job[@"status"] = @"pending";
+                if ([self isBatchJob:job]) {
+                    [self.jobs removeObject:job];
+                    [self.jobs addObject:job];
+                }
                 [self saveQueue];
                 NSTimeInterval delay = MIN(60.0, 5.0 * pow(2.0, [job[@"prepareRetries"] doubleValue]));
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{ [self processQueue]; });
+                if ([self isBatchJob:job]) [self processQueue];
+                return;
+            }
+            if (!segments && [job[@"videoID"] length] > 0 &&
+                [job[@"resolveAttempts"] integerValue] < 6) {
+                // Signed URL expired while queued: resolve a fresh one
+                // instead of failing the track.
+                job[@"playlistURL"] = @"";
+                job[@"status"] = @"pending";
+                [self saveQueue];
+                [self processQueue];
                 return;
             }
             if (!segments) {
@@ -503,9 +747,12 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                     job[@"status"] = @"failed";
                     job[@"errorReason"] = @"expired";
                     job[@"segments"] = @[];
-                    [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"]
-                        title:job[@"mediaName"] message:LOC(@"DOWNLOAD_ERROR_EXPIRED")];
+                    if (![self isBatchJob:job]) {
+                        [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"]
+                            title:job[@"mediaName"] message:LOC(@"DOWNLOAD_ERROR_EXPIRED")];
+                    }
                     [self postNotificationForJob:job success:NO];
+                    [self postJobFinished:job result:@"failed"];
                     [self saveQueue];
                 }
                 [self processQueue];
@@ -516,6 +763,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             [[NSFileManager defaultManager] removeItemAtURL:[self partsURLForJob:job] error:nil];
             job[@"segments"] = segments;
             job[@"ext"] = ext;
+            job[@"prepareRetries"] = @0;
             job[@"status"] = @"downloading";
             [self.fallbacks removeObjectForKey:job[@"id"]];
             [self saveQueue];
@@ -641,7 +889,10 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             NSString *cover = [coverURL.path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
             [fm removeItemAtURL:destinationURL error:nil];
             [YTMUFFmpegLock() lock];
-            if (hasCover) {
+            // Opus-in-webm copied into an .m4a container may mux fine
+            // yet not play in AVPlayer: re-encode those straight to AAC.
+            BOOL needsReencode = [snapshot[@"ext"] isEqualToString:@"webm"];
+            if (hasCover && !needsReencode) {
                 returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:
                     @"-y -i '%@' -i '%@' -map 0:a -map 1:v -c copy -disposition:v attached_pic %@ '%@'",
                     in, cover, metadata, out]];
@@ -649,9 +900,18 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                     [fm removeItemAtURL:destinationURL error:nil];
                 }
             }
-            if (returnCode != RETURN_CODE_SUCCESS && returnCode != RETURN_CODE_CANCEL) {
+            if (!needsReencode &&
+                returnCode != RETURN_CODE_SUCCESS && returnCode != RETURN_CODE_CANCEL) {
                 returnCode = [MobileFFmpeg execute:
                               [NSString stringWithFormat:@"-y -i '%@' -c copy %@ '%@'", in, metadata, out]];
+            }
+            if (needsReencode && hasCover) {
+                returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:
+                    @"-y -i '%@' -i '%@' -map 0:a -map 1:v -c:a aac -b:a 256k -c:v copy -disposition:v attached_pic %@ '%@'",
+                    in, cover, metadata, out]];
+                if (returnCode != RETURN_CODE_SUCCESS) {
+                    [fm removeItemAtURL:destinationURL error:nil];
+                }
             }
             if (returnCode != RETURN_CODE_SUCCESS && returnCode != RETURN_CODE_CANCEL) {
                 // Segment container may need a re-encode to land in m4a.
@@ -688,15 +948,21 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             if (success) {
                 [fm removeItemAtURL:[self partsURLForJob:job] error:nil];
                 [[NSNotificationCenter defaultCenter] postNotificationName:@"ReloadDataNotification" object:nil];
-                [[YTMUDownloadBanner sharedBanner] showDoneForJobID:job[@"id"] title:job[@"mediaName"]];
+                if (![self isBatchJob:job]) {
+                    [[YTMUDownloadBanner sharedBanner] showDoneForJobID:job[@"id"] title:job[@"mediaName"]];
+                }
                 [self postNotificationForJob:job success:YES];
+                [self postJobFinished:job result:@"done"];
             } else {
                 [fm removeItemAtURL:destinationURL error:nil];
                 NSInteger retries = [job[@"muxRetries"] integerValue] + 1;
                 job[@"muxRetries"] = @(retries);
-                [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"] title:job[@"mediaName"] message:LOC(@"DOWNLOAD_ERROR_MUX")];
+                if (![self isBatchJob:job]) {
+                    [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"] title:job[@"mediaName"] message:LOC(@"DOWNLOAD_ERROR_MUX")];
+                }
                 [self postNotificationForJob:job success:NO];
                 if (retries >= 3) {
+                    [self postJobFinished:job result:@"failed"];
                     // Terminal for now: keep the job visible as failed
                     // with a reason; retry from the queue screen.
                     [fm removeItemAtURL:[self partsURLForJob:job] error:nil];
@@ -737,6 +1003,10 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             @"status": job[@"status"] ?: @"pending",
             @"progress": @(total ? (double)done / (double)total : 0),
             @"errorReason": job[@"errorReason"] ?: @"",
+            @"batchID": job[@"batchID"] ?: @"",
+            @"batchTitle": job[@"batchTitle"] ?: @"",
+            @"batchIndex": job[@"batchIndex"] ?: @0,
+            @"batchTotal": job[@"batchTotal"] ?: @0,
         }];
     }
     return snapshot;
@@ -774,7 +1044,23 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         job[@"generation"] = [NSUUID UUID].UUIDString;
         job[@"muxRetries"] = @0;
         job[@"prepareRetries"] = @0;
+        job[@"resolveAttempts"] = @0;
+        // Deferred jobs re-resolve a fresh stream URL on retry; the
+        // stored one is exactly what expired. A URL just supplied by
+        // the player (single-track re-tap) is fresh and kept.
+        if ([job[@"videoID"] length] > 0 &&
+            ![job[@"freshPlaylistURL"] boolValue]) {
+            job[@"playlistURL"] = @"";
+        }
+        [job removeObjectForKey:@"freshPlaylistURL"];
         [job removeObjectForKey:@"errorReason"];
+        if ([self isBatchJob:job]) {
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:YTMUDownloadJobRetriedNotification object:nil
+                            userInfo:@{@"jobID": job[@"id"] ?: @"",
+                                       @"batchID": job[@"batchID"] ?: @"",
+                                       @"batchTitle": job[@"batchTitle"] ?: @""}];
+        }
         // Move to the front so the retry the user asked for runs next.
         [self.jobs removeObject:job];
         [self.jobs insertObject:job atIndex:0];
@@ -787,7 +1073,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 #pragma mark - Banner / notifications
 
 - (void)updateBannerForJob:(NSDictionary *)job {
-    if (!job || ![self.jobs containsObject:job]) return;
+    if (!job || ![self.jobs containsObject:(NSMutableDictionary *)job]) return;
     for (NSMutableDictionary *candidate in self.jobs) {
         if ([candidate[@"status"] isEqualToString:@"failed"]) continue;
         if (candidate != job) return;
@@ -796,11 +1082,31 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
     NSUInteger total = [job[@"segments"] count];
     NSUInteger done = total ? [self downloadedCountForJob:job] : 0;
     NSString *jobID = job[@"id"];
+    NSString *bannerTitle = job[@"mediaName"];
+    if ([self isBatchJob:job] && [job[@"batchTotal"] integerValue] > 0) {
+        // Overall batch progress: "Playlist (3/20) — Artist - Title".
+        bannerTitle = [NSString stringWithFormat:@"%@ (%ld/%ld) — %@",
+                       job[@"batchTitle"],
+                       (long)[job[@"batchIndex"] integerValue],
+                       (long)[job[@"batchTotal"] integerValue],
+                       job[@"mediaName"]];
+    }
     __weak typeof(self) weakSelf = self;
-    [[YTMUDownloadBanner sharedBanner] showProgressForJobID:jobID
-                                                      title:job[@"mediaName"]
+    // One banner identity per batch: swiping it away hides the whole
+    // playlist's progress, not just the current track's.
+    NSString *bannerJobID = [self isBatchJob:job] ? job[@"batchID"] : jobID;
+    NSUInteger queueCount = self.jobs.count;
+    if ([self isBatchJob:job]) {
+        queueCount = 0;
+        for (NSMutableDictionary *candidate in self.jobs) {
+            if ([candidate[@"batchID"] isEqualToString:job[@"batchID"]] &&
+                ![candidate[@"status"] isEqualToString:@"failed"]) queueCount++;
+        }
+    }
+    [[YTMUDownloadBanner sharedBanner] showProgressForJobID:bannerJobID
+                                                      title:bannerTitle
                                                    progress:total ? (float)done / (float)total : 0
-                                                 queueCount:self.jobs.count
+                                                 queueCount:queueCount
                                               cancelHandler:^{ [weakSelf cancelJobWithID:jobID]; }];
 }
 
@@ -815,6 +1121,8 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 }
 
 - (void)postNotificationForJob:(NSDictionary *)job success:(BOOL)success {
+    // Batch jobs notify once with the playlist summary, not per track.
+    if ([self isBatchJob:job]) return;
     NSString *mediaName = [job[@"mediaName"] copy];
     NSString *jobID = [job[@"id"] copy];
     if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) return;
@@ -940,12 +1248,28 @@ didCompleteWithError:(NSError *)error {
             }
         }];
         [[NSFileManager defaultManager] removeItemAtURL:[self partsURLForJob:job] error:nil];
+        if ([reason isEqualToString:@"expired"] &&
+            [job[@"videoID"] length] > 0 &&
+            [job[@"resolveAttempts"] integerValue] < 6) {
+            // Segment URLs expired mid-download: re-resolve and retry
+            // the track instead of failing it out of the playlist.
+            job[@"playlistURL"] = @"";
+            job[@"segments"] = @[];
+            job[@"status"] = @"pending";
+            job[@"generation"] = [NSUUID UUID].UUIDString;
+            [self saveQueue];
+            [self processQueue];
+            return;
+        }
         job[@"status"] = @"failed";
         job[@"errorReason"] = reason;
         job[@"segments"] = @[];
-        [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"] title:job[@"mediaName"]
-            message:LOC([reason isEqualToString:@"network"] ? @"DOWNLOAD_ERROR_NETWORK" : @"DOWNLOAD_ERROR_EXPIRED")];
+        if (![self isBatchJob:job]) {
+            [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"] title:job[@"mediaName"]
+                message:LOC([reason isEqualToString:@"network"] ? @"DOWNLOAD_ERROR_NETWORK" : @"DOWNLOAD_ERROR_EXPIRED")];
+        }
         [self postNotificationForJob:job success:NO];
+        [self postJobFinished:job result:@"failed"];
         [self.owners removeObjectForKey:job[@"id"]];
         [self saveQueue];
         [self processQueue];

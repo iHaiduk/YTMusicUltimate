@@ -31,6 +31,13 @@ extern NSString *YTMUFFmpegMetadataArgumentsEx(NSString *title, NSString *artist
 // the downloads library refresh from -queueSnapshot.
 extern NSString *const YTMUDownloadQueueChangedNotification;
 
+// Posted (main queue) when a job reaches a terminal state or a failed
+// job is retried. userInfo: jobID, batchID, batchTitle, and for
+// finished also result (done/failed/cancelled). Playlist batches use
+// these for their final summary.
+extern NSString *const YTMUDownloadJobFinishedNotification;
+extern NSString *const YTMUDownloadJobRetriedNotification;
+
 @interface YTMUBackgroundDownloadManager : NSObject
 
 + (instancetype)sharedManager;
@@ -50,6 +57,27 @@ extern NSString *const YTMUDownloadQueueChangedNotification;
              trackNumber:(NSInteger)trackNumber
                    owner:(id)owner
                 fallback:(void (^)(void))fallback;
+
+// Deferred job for playlist/album downloads: no stream URL yet. The
+// URL is resolved from the videoID when the job reaches the front of
+// the queue (and re-resolved on retry / expiry), so a long playlist
+// never sits on expiring signed URLs. batch* fields drive the banner
+// "Playlist (3/20)" progress and the final batch summary; pass a nil
+// batchID for a standalone deferred job.
+- (void)enqueueDeferredJobWithID:(NSString *)jobID
+                       mediaName:(NSString *)mediaName
+                        duration:(NSInteger)duration
+                         videoID:(NSString *)videoID
+                      artworkURL:(NSString *)artworkURL
+                           title:(NSString *)title
+                          artist:(NSString *)artist
+                           album:(NSString *)album
+                            year:(NSInteger)year
+                     trackNumber:(NSInteger)trackNumber
+                         batchID:(NSString *)batchID
+                      batchTitle:(NSString *)batchTitle
+                      batchIndex:(NSUInteger)batchIndex
+                      batchTotal:(NSUInteger)batchTotal;
 
 - (void)cancelJobWithID:(NSString *)jobID;
 

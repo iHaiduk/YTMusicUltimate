@@ -134,7 +134,7 @@
             [self.bannerView.leadingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.leadingAnchor constant:12],
             [self.bannerView.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-12],
             [self.bannerView.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-118],
-            [view.heightAnchor constraintEqualToConstant:60],
+            [self.bannerView.heightAnchor constraintEqualToConstant:60],
         ]];
     }
     [window bringSubviewToFront:self.bannerView];
@@ -216,6 +216,16 @@
 
 - (void)showDoneForJobID:(NSString *)jobID title:(NSString *)title {
     [self showTerminalForJobID:jobID title:title message:LOC(@"DOWNLOAD_DONE") icon:@"checkmark.circle.fill" delay:3.0];
+}
+
+- (void)showSummaryForJobID:(NSString *)jobID
+                      title:(NSString *)title
+                    message:(NSString *)message
+                    success:(BOOL)success {
+    [self showTerminalForJobID:jobID title:title message:message
+                          icon:success ? @"checkmark.circle.fill"
+                                       : @"exclamationmark.circle.fill"
+                         delay:5.0];
 }
 
 - (void)showErrorForJobID:(NSString *)jobID title:(NSString *)title message:(NSString *)message {
