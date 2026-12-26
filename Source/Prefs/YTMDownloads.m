@@ -1031,6 +1031,11 @@ typedef NS_ENUM(NSInteger, YTMUSortMode) {
         else if ([reason isEqualToString:@"expired"]) detail = LOC(@"DOWNLOAD_ERROR_EXPIRED");
         else if ([reason isEqualToString:@"space"]) detail = LOC(@"DOWNLOAD_ERROR_SPACE");
         else if ([reason isEqualToString:@"mux"]) detail = LOC(@"DOWNLOAD_ERROR_MUX");
+        NSString *errorDetail = job[@"errorDetail"];
+        if (errorDetail.length > 0) {
+            return [NSString stringWithFormat:@"%@ · %@\n%@",
+                    LOC(@"STATUS_FAILED"), detail, errorDetail];
+        }
         return [NSString stringWithFormat:@"%@ · %@", LOC(@"STATUS_FAILED"), detail];
     }
     if ([[YTMUBackgroundDownloadManager sharedManager] isQueuePaused]) return LOC(@"QUEUE_PAUSED");

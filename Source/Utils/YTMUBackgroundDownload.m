@@ -1,5 +1,6 @@
 #import "YTMUBackgroundDownload.h"
 #import "YTMUPlaylistDownload.h"
+#import "YTMUPlayerResolver.h"
 #import "YTMUPrefs.h"
 #import "YTMUDownloadBanner.h"
 #import "../Headers/Localization.h"
@@ -544,6 +545,26 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 
 - (void)prepareJob:(NSMutableDictionary *)job {
     if ([self.preparing containsObject:job[@"id"]]) return;
+    NSTimeInterval retryAfter = [job[@"retryAfter"] doubleValue];
+    if (retryAfter > NSDate.date.timeIntervalSince1970) {
+        // Backoff in place: external processQueue triggers (enqueue,
+        // foregrounding) must not restart the track early and spin.
+        static NSMutableSet<NSString *> *scheduled;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ scheduled = [NSMutableSet set]; });
+        NSString *key = [NSString stringWithFormat:@"%@|%f", job[@"id"], retryAfter];
+        if (![scheduled containsObject:key]) {
+            [scheduled addObject:key];
+            NSTimeInterval delay = retryAfter - NSDate.date.timeIntervalSince1970;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [scheduled removeObject:key];
+                [self processQueue];
+            });
+        }
+        return;
+    }
+    [job removeObjectForKey:@"retryAfter"];
     [self.preparing addObject:job[@"id"]];
     job[@"status"] = @"preparing";
     [self saveQueue];
@@ -591,22 +612,26 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 [self saveQueue];
                 return;
             }
-            if ([job[@"prepareRetries"] integerValue] < 5) {
-                job[@"prepareRetries"] = @([job[@"prepareRetries"] integerValue] + 1);
+            // No rotation: cycling a failing track behind the batch
+            // made the banner loop through the whole playlist again
+            // and again. One retry in place after a backoff, then an
+            // honest terminal failure with the resolver's reason.
+            if ([job[@"resolveRetries"] integerValue] < 1) {
+                job[@"resolveRetries"] = @([job[@"resolveRetries"] integerValue] + 1);
                 job[@"status"] = @"pending";
-                // Rotate behind the rest of the playlist: one bad
-                // track must not stall the whole batch on backoff.
-                [self.jobs removeObject:job];
-                [self.jobs addObject:job];
+                job[@"errorDetail"] = error.localizedDescription ?: @"resolve failed";
+                job[@"retryAfter"] = @(NSDate.date.timeIntervalSince1970 + 15);
                 [self saveQueue];
-                NSTimeInterval delay = MIN(60.0, 5.0 * pow(2.0, [job[@"prepareRetries"] doubleValue]));
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                [self updateBannerForJob:job];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{ [self processQueue]; });
-                [self processQueue];
                 return;
             }
             job[@"status"] = @"failed";
             job[@"errorReason"] = @"expired";
+            job[@"errorDetail"] = error.localizedDescription ?: @"resolve failed";
+            NSLog(@"[YTMU] download failed stage=resolve job=%@ %@",
+                  job[@"id"], job[@"errorDetail"]);
             job[@"segments"] = @[];
             if (![self isBatchJob:job]) {
                 [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"]
@@ -643,6 +668,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 ? @"webm" : @"m4a";
         }
         NSData *data = nil;
+        __block NSInteger manifestStatus = 0;
         if (!segments && playlistURL) {
             __block NSData *responseData = nil;
             __block NSInteger statusCode = 0;
@@ -658,6 +684,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 dispatch_semaphore_signal(semaphore);
             }] resume];
             dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+            manifestStatus = statusCode;
             if (requestError || statusCode == 0) transportError = YES;
             else if (statusCode >= 200 && statusCode < 300) data = responseData;
         }
@@ -703,29 +730,30 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 return;
             }
             if (!segments && transportError &&
-                [job[@"prepareRetries"] integerValue] < 5) {
-                // Offline / transient: stay queued and retry with
-                // backoff instead of losing the job to the legacy path.
-                // Batch jobs rotate behind the playlist meanwhile.
+                [job[@"prepareRetries"] integerValue] < 2) {
+                // Offline / transient: retry in place with backoff.
+                // Never rotate: the banner must walk the batch once,
+                // in order, not cycle failing tracks to the back.
                 job[@"prepareRetries"] = @([job[@"prepareRetries"] integerValue] + 1);
                 job[@"status"] = @"pending";
-                if ([self isBatchJob:job]) {
-                    [self.jobs removeObject:job];
-                    [self.jobs addObject:job];
-                }
+                NSTimeInterval delay = 10.0 * [job[@"prepareRetries"] doubleValue];
+                job[@"retryAfter"] = @(NSDate.date.timeIntervalSince1970 + delay);
                 [self saveQueue];
-                NSTimeInterval delay = MIN(60.0, 5.0 * pow(2.0, [job[@"prepareRetries"] doubleValue]));
+                [self updateBannerForJob:job];
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{ [self processQueue]; });
-                if ([self isBatchJob:job]) [self processQueue];
                 return;
             }
             if (!segments && [job[@"videoID"] length] > 0 &&
-                [job[@"resolveAttempts"] integerValue] < 6) {
+                [job[@"resolveAttempts"] integerValue] < 4) {
                 // Signed URL expired while queued: resolve a fresh one
-                // instead of failing the track.
+                // instead of failing the track. Drop the cached player
+                // response first, or re-resolve returns the same dead
+                // manifest URL; back off instead of cycling fast.
+                [YTMUPlayerResolver invalidateVideoID:job[@"videoID"]];
                 job[@"playlistURL"] = @"";
                 job[@"status"] = @"pending";
+                job[@"retryAfter"] = @(NSDate.date.timeIntervalSince1970 + 10);
                 [self saveQueue];
                 [self processQueue];
                 return;
@@ -746,6 +774,12 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 } else {
                     job[@"status"] = @"failed";
                     job[@"errorReason"] = @"expired";
+                    job[@"errorDetail"] = manifestStatus > 0
+                        ? [NSString stringWithFormat:@"manifest: HTTP %ld",
+                           (long)manifestStatus]
+                        : @"manifest: unusable playlist";
+                    NSLog(@"[YTMU] download failed stage=manifest job=%@ %@",
+                          job[@"id"], job[@"errorDetail"]);
                     job[@"segments"] = @[];
                     if (![self isBatchJob:job]) {
                         [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"]
@@ -827,6 +861,14 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 
 - (void)muxJob:(NSMutableDictionary *)job {
     if (self.muxing || self.queuePaused) return;
+    NSTimeInterval muxRetryAfter = [job[@"muxRetryAfter"] doubleValue];
+    if (muxRetryAfter > NSDate.date.timeIntervalSince1970) {
+        NSTimeInterval delay = muxRetryAfter - NSDate.date.timeIntervalSince1970;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [self processQueue]; });
+        return;
+    }
+    [job removeObjectForKey:@"muxRetryAfter"];
     self.muxing = YES;
     job[@"status"] = @"muxing";
     [self saveQueue];
@@ -957,25 +999,31 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 [fm removeItemAtURL:destinationURL error:nil];
                 NSInteger retries = [job[@"muxRetries"] integerValue] + 1;
                 job[@"muxRetries"] = @(retries);
+                // A cancelled mux (background time expired) may succeed
+                // in place; a real mux error is deterministic, so it
+                // fails terminally instead of rotating through the
+                // batch and cycling the banner.
+                if (returnCode == RETURN_CODE_CANCEL && retries < 3) {
+                    job[@"status"] = @"ready";
+                    job[@"muxRetryAfter"] = @(NSDate.date.timeIntervalSince1970 + 20);
+                    [self saveQueue];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{ [self processQueue]; });
+                    return;
+                }
                 if (![self isBatchJob:job]) {
                     [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"] title:job[@"mediaName"] message:LOC(@"DOWNLOAD_ERROR_MUX")];
                 }
                 [self postNotificationForJob:job success:NO];
-                if (retries >= 3) {
-                    [self postJobFinished:job result:@"failed"];
-                    // Terminal for now: keep the job visible as failed
-                    // with a reason; retry from the queue screen.
-                    [fm removeItemAtURL:[self partsURLForJob:job] error:nil];
-                    job[@"status"] = @"failed";
-                    job[@"errorReason"] = @"mux";
-                    [self.owners removeObjectForKey:job[@"id"]];
-                } else {
-                    // Parts stay on disk; retry on next foregrounding,
-                    // rotated behind other jobs so they are not blocked.
-                    job[@"status"] = @"ready";
-                    [self.jobs removeObject:job];
-                    [self.jobs addObject:job];
-                }
+                [self postJobFinished:job result:@"failed"];
+                [fm removeItemAtURL:[self partsURLForJob:job] error:nil];
+                job[@"status"] = @"failed";
+                job[@"errorReason"] = @"mux";
+                job[@"errorDetail"] = [NSString stringWithFormat:
+                    @"mux: ffmpeg rc=%d", returnCode];
+                NSLog(@"[YTMU] download failed stage=mux job=%@ %@",
+                      job[@"id"], job[@"errorDetail"]);
+                [self.owners removeObjectForKey:job[@"id"]];
                 [self saveQueue];
                 [self processQueue];
                 return;
@@ -1003,6 +1051,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             @"status": job[@"status"] ?: @"pending",
             @"progress": @(total ? (double)done / (double)total : 0),
             @"errorReason": job[@"errorReason"] ?: @"",
+            @"errorDetail": job[@"errorDetail"] ?: @"",
             @"batchID": job[@"batchID"] ?: @"",
             @"batchTitle": job[@"batchTitle"] ?: @"",
             @"batchIndex": job[@"batchIndex"] ?: @0,
@@ -1044,6 +1093,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         job[@"generation"] = [NSUUID UUID].UUIDString;
         job[@"muxRetries"] = @0;
         job[@"prepareRetries"] = @0;
+        job[@"resolveRetries"] = @0;
         job[@"resolveAttempts"] = @0;
         // Deferred jobs re-resolve a fresh stream URL on retry; the
         // stored one is exactly what expired. A URL just supplied by
@@ -1054,6 +1104,8 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         }
         [job removeObjectForKey:@"freshPlaylistURL"];
         [job removeObjectForKey:@"errorReason"];
+        [job removeObjectForKey:@"errorDetail"];
+        [job removeObjectForKey:@"retryAfter"];
         if ([self isBatchJob:job]) {
             [[NSNotificationCenter defaultCenter]
                 postNotificationName:YTMUDownloadJobRetriedNotification object:nil
@@ -1222,7 +1274,13 @@ didCompleteWithError:(NSError *)error {
         NSString *retryKey = task.taskDescription;
         NSUInteger retries = self.retries[retryKey].unsignedIntegerValue;
         NSArray *segments = job[@"segments"];
-        if (retries < 3 && index < segments.count) {
+        NSInteger httpStatus = [task.response isKindOfClass:[NSHTTPURLResponse class]]
+            ? [(NSHTTPURLResponse *)task.response statusCode] : 0;
+        // 403/429 mean the signed URL or the account is being refused:
+        // hammering the same segment only makes it worse. Fall through
+        // to one re-resolve (capped) or a terminal failure.
+        BOOL refused = httpStatus == 403 || httpStatus == 429;
+        if (!refused && retries < 3 && index < segments.count) {
             self.retries[retryKey] = @(retries + 1);
             NSURL *url = [NSURL URLWithString:segments[index]];
             if (url) {
@@ -1248,14 +1306,16 @@ didCompleteWithError:(NSError *)error {
             }
         }];
         [[NSFileManager defaultManager] removeItemAtURL:[self partsURLForJob:job] error:nil];
-        if ([reason isEqualToString:@"expired"] &&
+        if ([reason isEqualToString:@"expired"] && httpStatus != 429 &&
             [job[@"videoID"] length] > 0 &&
-            [job[@"resolveAttempts"] integerValue] < 6) {
+            [job[@"resolveAttempts"] integerValue] < 4) {
             // Segment URLs expired mid-download: re-resolve and retry
             // the track instead of failing it out of the playlist.
+            [YTMUPlayerResolver invalidateVideoID:job[@"videoID"]];
             job[@"playlistURL"] = @"";
             job[@"segments"] = @[];
             job[@"status"] = @"pending";
+            job[@"retryAfter"] = @(NSDate.date.timeIntervalSince1970 + 10);
             job[@"generation"] = [NSUUID UUID].UUIDString;
             [self saveQueue];
             [self processQueue];
@@ -1263,6 +1323,12 @@ didCompleteWithError:(NSError *)error {
         }
         job[@"status"] = @"failed";
         job[@"errorReason"] = reason;
+        job[@"errorDetail"] = httpStatus > 0
+            ? [NSString stringWithFormat:@"download: HTTP %ld", (long)httpStatus]
+            : [NSString stringWithFormat:@"download: %@",
+               error.localizedDescription ?: @"segment failed"];
+        NSLog(@"[YTMU] download failed stage=download job=%@ %@",
+              job[@"id"], job[@"errorDetail"]);
         job[@"segments"] = @[];
         if (![self isBatchJob:job]) {
             [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"] title:job[@"mediaName"]
