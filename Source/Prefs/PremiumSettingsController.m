@@ -1,4 +1,5 @@
 #import "PremiumSettingsController.h"
+#import "../Utils/YTMUPrefs.h"
 
 @implementation PremiumSettingsController
 
@@ -40,7 +41,6 @@
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"cell"];
     }
 
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"]];
 
     if (indexPath.section == 0) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"cell1"];
@@ -62,7 +62,7 @@
         switchControl.onTintColor = [UIColor colorWithRed:30.0/255.0 green:150.0/255.0 blue:245.0/255.0 alpha:1.0];
         [switchControl addTarget:self action:@selector(toggleSwitch:) forControlEvents:UIControlEventValueChanged];
         switchControl.tag = indexPath.row;
-        switchControl.on = [YTMUltimateDict[data[@"key"]] boolValue];
+        switchControl.on = YTMUBool(data[@"key"]);
         cell.accessoryView = switchControl;
     }
 
@@ -81,11 +81,7 @@
     ];
 
     NSDictionary *data = settingsData[sender.tag];
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
-
-    [YTMUltimateDict setObject:@([sender isOn]) forKey:data[@"key"]];
-    [defaults setObject:YTMUltimateDict forKey:@"YTMUltimate"];
+    YTMUSetObject(@([sender isOn]), data[@"key"]);
 }
 
 @end

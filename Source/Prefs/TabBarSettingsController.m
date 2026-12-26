@@ -1,4 +1,5 @@
 #import "TabBarSettingsController.h"
+#import "../Utils/YTMUPrefs.h"
 
 @implementation OtherSettingsController
 
@@ -54,7 +55,6 @@
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"cell"];
     }
 
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"]];
 
     if (indexPath.section == 0 && indexPath.row == 0) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"cell0"];
@@ -70,7 +70,7 @@
             }
         }
 
-        startupPage.selectedSegmentIndex = [YTMUltimateDict[@"startupPage"] integerValue];
+        startupPage.selectedSegmentIndex = YTMUInt(@"startupPage");
         [startupPage addTarget:self action:@selector(startupPageSelect:) forControlEvents:UIControlEventValueChanged];
         [cell.contentView addSubview:startupPage];
         startupPage.translatesAutoresizingMaskIntoConstraints = NO;
@@ -99,7 +99,7 @@
         switchControl.onTintColor = [UIColor colorWithRed:30.0/255.0 green:150.0/255.0 blue:245.0/255.0 alpha:1.0];
         [switchControl addTarget:self action:@selector(toggleSwitch:) forControlEvents:UIControlEventValueChanged];
         switchControl.tag = indexPath.row;
-        switchControl.on = [YTMUltimateDict[data[@"key"]] boolValue];
+        switchControl.on = YTMUBool(data[@"key"]);
         cell.accessoryView = switchControl;
     }
 
@@ -119,11 +119,7 @@
 }
 
 - (void)startupPageSelect:(UISegmentedControl *)sender {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
-
-    [YTMUltimateDict setObject:@(sender.selectedSegmentIndex) forKey:@"startupPage"];
-    [defaults setObject:YTMUltimateDict forKey:@"YTMUltimate"];
+    YTMUSetObject(@(sender.selectedSegmentIndex), @"startupPage");
 }
 
 - (void)toggleSwitch:(UISwitch *)sender {
@@ -137,11 +133,7 @@
     ];
 
     NSDictionary *data = settingsData[sender.tag];
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
-
-    [YTMUltimateDict setObject:@([sender isOn]) forKey:data[@"key"]];
-    [defaults setObject:YTMUltimateDict forKey:@"YTMUltimate"];
+    YTMUSetObject(@([sender isOn]), data[@"key"]);
 }
 
 @end

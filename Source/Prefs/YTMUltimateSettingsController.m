@@ -1,4 +1,5 @@
 #import "YTMUltimateSettingsController.h"
+#import "../Utils/YTMUPrefs.h"
 
 @implementation YTMUltimateSettingsController
 
@@ -10,13 +11,7 @@
                                                                    target:self
                                                                    action:@selector(closeButtonTapped:)]; 
 
-    UIBarButtonItem *applyButton = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"checkmark"]
-                                                                    style:UIBarButtonItemStylePlain
-                                                                   target:self
-                                                                   action:@selector(applyButtonTapped:)]; 
-
     self.navigationItem.leftBarButtonItem = closeButton;
-    self.navigationItem.rightBarButtonItem = applyButton;
 
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -32,10 +27,8 @@
     ]];
 
     //Init isEnabled for first time
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"]];
-    if (!YTMUltimateDict[@"YTMUltimateIsEnabled"]) {
-        [YTMUltimateDict setObject:@(1) forKey:@"YTMUltimateIsEnabled"];
-        [[NSUserDefaults standardUserDefaults] setObject:YTMUltimateDict forKey:@"YTMUltimate"];
+    if (!YTMUAllPrefs()[@"YTMUltimateIsEnabled"]) {
+        YTMUSetObject(@YES, @"YTMUltimateIsEnabled");
     }
 
 }
@@ -75,11 +68,11 @@
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section{
     switch (section) {
         case 0:
-            return 1;
+            return YTMUSafeModeActive() ? 2 : 1;
         case 1:
             return 5;
         case 2:
-            return 1;
+            return 3;
         case 3:
             return 4;
         default:
@@ -99,9 +92,7 @@
         }
     }
 
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"]];
-
-    if (indexPath.section == 0) {
+    if (indexPath.section == 0 && indexPath.row == 0) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"masterSection"];
 
         cell.textLabel.text = LOC(@"ENABLED");
@@ -113,9 +104,21 @@
         ABCSwitch *masterSwitch = [[NSClassFromString(@"ABCSwitch") alloc] init];
         masterSwitch.onTintColor = [UIColor colorWithRed:230/255.0 green:75/255.0 blue:75/255.0 alpha:255/255.0];
         [masterSwitch addTarget:self action:@selector(toggleMasterSwitch:) forControlEvents:UIControlEventValueChanged];
-        masterSwitch.on = [YTMUltimateDict[@"YTMUltimateIsEnabled"] boolValue];
+        masterSwitch.on = YTMUBool(@"YTMUltimateIsEnabled");
         cell.accessoryView = masterSwitch;
 
+        return cell;
+    }
+
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"safeModeSection"];
+        cell.textLabel.text = LOC(@"SAFE_MODE");
+        cell.textLabel.textColor = [UIColor systemRedColor];
+        cell.detailTextLabel.text = LOC(@"SAFE_MODE_DESC");
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.imageView.image = [UIImage systemImageNamed:@"exclamationmark.triangle"];
+        cell.imageView.tintColor = [UIColor systemRedColor];
         return cell;
     }
 
@@ -137,6 +140,17 @@
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.imageView.image = [UIImage systemImageNamed:settingData[@"image"]];
 
+        return cell;
+    }
+
+    if (indexPath.section == 2 && indexPath.row > 0) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"backupSection"];
+        BOOL isExport = indexPath.row == 1;
+        cell.textLabel.text = LOC(isExport ? @"EXPORT_SETTINGS" : @"IMPORT_SETTINGS");
+        cell.detailTextLabel.text = LOC(isExport ? @"EXPORT_SETTINGS_DESC" : @"IMPORT_SETTINGS_DESC");
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.imageView.image = [UIImage systemImageNamed:isExport ? @"square.and.arrow.up" : @"square.and.arrow.down"];
         return cell;
     }
 
@@ -206,10 +220,23 @@
 
 #pragma mark - UITableViewDelegate
 - (BOOL)tableView:(UITableView *)tableView shouldHighlightRowAtIndexPath:(NSIndexPath *)indexPath {
-    return indexPath.section == 0 ? NO : YES;
+    // Master switch row (0,0) is not selectable; the safe-mode row is.
+    return !(indexPath.section == 0 && indexPath.row == 0);
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        [self confirmResetSafeMode];
+    }
+
+    if (indexPath.section == 2 && indexPath.row == 1) {
+        [self exportSettings];
+    }
+
+    if (indexPath.section == 2 && indexPath.row == 2) {
+        [self importSettings];
+    }
+
     if (indexPath.section == 1) {
         NSArray *controllers = @[[PremiumSettingsController class],
                                  [PlayerSettingsController class],
@@ -266,29 +293,73 @@
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
-- (void)applyButtonTapped:(id)sender {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LOC(@"WARNING") message:LOC(@"APPLY_MESSAGE") preferredStyle:UIAlertControllerStyleAlert];
+- (void)toggleMasterSwitch:(UISwitch *)sender {
+    YTMUSetObject(@([sender isOn]), @"YTMUltimateIsEnabled");
+}
 
-    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-    }]];
-
+- (void)confirmResetSafeMode {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LOC(@"SAFE_MODE")
+                                                                   message:LOC(@"SAFE_MODE_RESET_CONFIRM")
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL") style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:LOC(@"YES") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [[UIApplication sharedApplication] performSelector:@selector(suspend)];
-            [NSThread sleepForTimeInterval:1.0];
-            exit(0);
-        });
+        YTMUResetSafeMode();
+        [self.tableView reloadData];
     }]];
-
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)toggleMasterSwitch:(UISwitch *)sender {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *twitchDvnDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
+- (void)exportSettings {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:YTMUAllPrefs()
+                                                   options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
+                                                     error:nil];
+    if (!data) return;
+    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    [UIPasteboard generalPasteboard].string = json;
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[json] applicationActivities:nil];
+    share.popoverPresentationController.sourceView = self.view;
+    [self presentViewController:share animated:YES completion:nil];
+}
 
-    [twitchDvnDict setObject:@([sender isOn]) forKey:@"YTMUltimateIsEnabled"];
-    [defaults setObject:twitchDvnDict forKey:@"YTMUltimate"];
+- (void)importSettings {
+    NSString *json = [UIPasteboard generalPasteboard].string;
+    id parsed = json ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
+
+    // Only a flat dictionary of strings/numbers is a valid prefs export.
+    BOOL valid = [parsed isKindOfClass:[NSDictionary class]];
+    if (valid) {
+        for (id value in [parsed allValues]) {
+            if (![value isKindOfClass:[NSString class]] && ![value isKindOfClass:[NSNumber class]]) {
+                valid = NO;
+                break;
+            }
+        }
+    }
+
+    if (!valid) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:LOC(@"WARNING")
+                                                                       message:LOC(@"IMPORT_INVALID")
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CLOSE") style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+    NSString *message = [NSString stringWithFormat:LOC(@"IMPORT_CONFIRM"), (long)[parsed count]];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LOC(@"IMPORT_SETTINGS")
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL") style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"YES") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        NSMutableDictionary *prefs = [NSMutableDictionary dictionaryWithDictionary:parsed];
+        // Never let an import flip the master switch: keep the current value.
+        id master = YTMUAllPrefs()[@"YTMUltimateIsEnabled"];
+        if (master) prefs[@"YTMUltimateIsEnabled"] = master;
+        else [prefs removeObjectForKey:@"YTMUltimateIsEnabled"];
+        YTMUReplacePrefs(prefs);
+        [self.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 @end

@@ -1,7 +1,7 @@
 "SETTINGS" = "Settings";
 "ENABLED" = "Enable YTMusicUltimate";
 "ENABLED_DESC" = "Premium features, no ads, background playback, etc.";
-"RESTART_FOOTER" = "Restart the app to apply changes";
+"RESTART_FOOTER" = "Most settings apply immediately; a few may need an app restart";
 
 "PREMIUM_SETTINGS" = "Premium options";
 "NO_ADS" = "No ads";
@@ -119,3 +119,33 @@
 "ALL_DOWNLOADS" = "all download audios"; //keep it lowercase
 "DELETE" = "Delete";
 "RENAME" = "Rename";
+
+"OFFLINE_AUTOPLAY_NEXT" = "Autoplay next download";
+"OFFLINE_AUTOPLAY_NEXT_DESC" = "Automatically plays the next downloaded track";
+"DOWNLOAD_QUALITY" = "Download quality";
+"QUALITY_BEST" = "Best";
+"QUALITY_MEDIUM" = "Medium";
+"QUALITY_LOW" = "Low";
+"PLAYBACK_SPEED" = "Default playback speed";
+"PLAYBACK_SPEED_DESC" = "Empty or 1.0 leaves speed untouched (0.25-3.0)";
+"SB_CATEGORIES" = "Categories";
+"SB_OFFTOPIC" = "Offtopic";
+"SB_ALL" = "All";
+"SLEEP_TIMER" = "Sleep timer";
+"OFF" = "Off";
+"SLEEP_TIMER_FADE" = "Fade out";
+"SLEEP_TIMER_FADE_DESC" = "Gradually lowers volume before stopping";
+"LASTFM" = "Last.fm";
+"LASTFM_ENABLED" = "Enable scrobbling";
+"LASTFM_API_KEY" = "API key";
+"LASTFM_SECRET" = "Shared secret";
+"LASTFM_SESSION_KEY" = "Session key";
+"EXPORT_SETTINGS" = "Export settings";
+"EXPORT_SETTINGS_DESC" = "Copies settings JSON to clipboard and opens share sheet. Includes Last.fm keys";
+"IMPORT_SETTINGS" = "Import settings";
+"IMPORT_SETTINGS_DESC" = "Replaces settings with JSON from clipboard";
+"IMPORT_CONFIRM" = "Replace current settings with %ld imported values? The master switch stays as is.";
+"IMPORT_INVALID" = "Clipboard does not contain valid settings JSON";
+"SAFE_MODE" = "Safe mode is on";
+"SAFE_MODE_DESC" = "Tweak disabled after repeated crashes. Tap to reset";
+"SAFE_MODE_RESET_CONFIRM" = "Turn safe mode off and re-enable the tweak?";

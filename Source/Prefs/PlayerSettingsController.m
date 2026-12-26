@@ -1,4 +1,5 @@
 #import "PlayerSettingsController.h"
+#import "../Utils/YTMUPrefs.h"
 
 @implementation PlayerSettingsController
 
@@ -26,19 +27,25 @@
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4;
+    return 6;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) {
-        return 7;
-    } if (section == 2) {
-        return 3;
-    } if (section == 3) {
-        return 2;
-    } else {
-        return 1;
+    switch (section) {
+        case 0: return 8;
+        case 1: return 3;
+        case 2: return 4;
+        case 3: return 2;
+        case 4: return 2;
+        case 5: return 4;
+        default: return 0;
     }
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (section == 4) return LOC(@"SLEEP_TIMER");
+    if (section == 5) return LOC(@"LASTFM");
+    return nil;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -56,7 +63,6 @@
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"cell"];
     }
 
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[[NSUserDefaults standardUserDefaults] dictionaryForKey:@"YTMUltimate"]];
 
     if (indexPath.section == 0) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"boolsCell"];
@@ -68,7 +74,8 @@
             @{@"title": LOC(@"SELECTABLE_LYRICS"), @"desc": LOC(@"SELECTABLE_LYRICS_DESC"), @"key": @"selectableLyrics"},
             @{@"title": LOC(@"VOLBAR"), @"desc": LOC(@"VOLBAR_DESC"), @"key": @"volBar"},
             @{@"title": LOC(@"NO_AUTORADIO"), @"desc": LOC(@"NO_AUTORADIO_DESC"), @"key": @"disableAutoRadio"},
-            @{@"title": LOC(@"SKIP_CONTENT_WARNING"), @"desc": LOC(@"SKIP_CONTENT_WARNING_DESC"), @"key": @"skipWarning"}
+            @{@"title": LOC(@"SKIP_CONTENT_WARNING"), @"desc": LOC(@"SKIP_CONTENT_WARNING_DESC"), @"key": @"skipWarning"},
+            @{@"title": LOC(@"OFFLINE_AUTOPLAY_NEXT"), @"desc": LOC(@"OFFLINE_AUTOPLAY_NEXT_DESC"), @"key": @"offlineAutoplayNext"}
         ];
 
         NSDictionary *data = settingsData[indexPath.row];
@@ -83,20 +90,56 @@
         switchControl.onTintColor = [UIColor colorWithRed:30.0/255.0 green:150.0/255.0 blue:245.0/255.0 alpha:1.0];
         [switchControl addTarget:self action:@selector(toggleSwitch:) forControlEvents:UIControlEventValueChanged];
         switchControl.tag = indexPath.row;
-        switchControl.on = [YTMUltimateDict[data[@"key"]] boolValue];
+        switchControl.on = YTMUBool(data[@"key"]);
         cell.accessoryView = switchControl;
 
         return cell;
     }
 
-    if (indexPath.section == 1) {
+    if (indexPath.section == 1 && indexPath.row == 0) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"avCell"];
         cell.textLabel.text = LOC(@"AV_DEFAULT_MODE");
 
         UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[[UIImage systemImageNamed:@"music.note"], [UIImage systemImageNamed:@"film"]]];
-        control.selectedSegmentIndex = [YTMUltimateDict[@"audioVideoMode"] integerValue];
+        control.selectedSegmentIndex = YTMUInt(@"audioVideoMode");
         [control addTarget:self action:@selector(controlSelect:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = control;
+
+        return cell;
+    }
+
+    if (indexPath.section == 1 && indexPath.row == 1) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"downloadQualityCell"];
+        cell.textLabel.text = LOC(@"DOWNLOAD_QUALITY");
+        cell.textLabel.adjustsFontSizeToFitWidth = YES;
+
+        UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[LOC(@"QUALITY_BEST"), LOC(@"QUALITY_MEDIUM"), LOC(@"QUALITY_LOW")]];
+        control.selectedSegmentIndex = MIN(MAX(YTMUInt(@"downloadQuality"), 0), 2);
+        [control addTarget:self action:@selector(downloadQualitySelect:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = control;
+
+        return cell;
+    }
+
+    if (indexPath.section == 1 && indexPath.row == 2) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"playbackSpeedCell"];
+        cell.textLabel.text = LOC(@"PLAYBACK_SPEED");
+        cell.textLabel.adjustsFontSizeToFitWidth = YES;
+        cell.detailTextLabel.text = LOC(@"PLAYBACK_SPEED_DESC");
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+
+        UITextField *textField = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 60, cell.contentView.frame.size.height)];
+        double speed = YTMUDouble(@"playbackSpeed");
+        textField.text = speed > 0 ? [NSString stringWithFormat:@"%g", speed] : @"";
+        textField.placeholder = @"1.0";
+        textField.font = [UIFont systemFontOfSize:13.0];
+        textField.keyboardType = UIKeyboardTypeDecimalPad;
+        textField.textAlignment = NSTextAlignmentRight;
+        textField.inputAccessoryView = [self KBToolbar:textField];
+        textField.delegate = self;
+        textField.tag = 1;
+        cell.accessoryView = textField;
 
         return cell;
     }
@@ -115,7 +158,7 @@
             switchControl.onTintColor = [UIColor colorWithRed:30.0/255.0 green:150.0/255.0 blue:245.0/255.0 alpha:1.0];
             [switchControl addTarget:self action:@selector(toggleSBSwitch:) forControlEvents:UIControlEventValueChanged];
             switchControl.tag = indexPath.row;
-            switchControl.on = [YTMUltimateDict[@"sponsorBlock"] boolValue];
+            switchControl.on = YTMUBool(@"sponsorBlock");
             cell.accessoryView = switchControl;
 
             return cell;
@@ -127,7 +170,7 @@
             cell.textLabel.text = LOC(@"SB_BEHAVIOR");
 
             UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[LOC(@"SB_SKIP"), LOC(@"SB_ASK")]];
-            control.selectedSegmentIndex = [YTMUltimateDict[@"sbSkipMode"] integerValue];
+            control.selectedSegmentIndex = YTMUInt(@"sbSkipMode");
             [control addTarget:self action:@selector(controlSbSelect:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = control;
 
@@ -141,7 +184,7 @@
             cell.textLabel.adjustsFontSizeToFitWidth = YES;
 
             UITextField *textField = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 80, cell.contentView.frame.size.height)];
-            textField.text = [NSString stringWithFormat:@"%ld", [YTMUltimateDict[@"sbDuration"] integerValue]];
+            textField.text = [NSString stringWithFormat:@"%ld", (long)YTMUInt(@"sbDuration")];
             textField.font = [UIFont systemFontOfSize:13.0];
             textField.keyboardType = UIKeyboardTypeNumberPad;
             textField.textAlignment = NSTextAlignmentRight;
@@ -152,8 +195,21 @@
 
             return cell;
         }
+
+        if (indexPath.row == 3) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"sbCategoryCell"];
+            cell.textLabel.text = LOC(@"SB_CATEGORIES");
+            cell.textLabel.adjustsFontSizeToFitWidth = YES;
+
+            UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[LOC(@"SB_OFFTOPIC"), LOC(@"SB_ALL")]];
+            control.selectedSegmentIndex = MIN(MAX(YTMUInt(@"sbCategoryMode"), 0), 1);
+            [control addTarget:self action:@selector(sbCategorySelect:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = control;
+
+            return cell;
+        }
     }
-    
+
     if (indexPath.section == 3) {
         if (indexPath.row == 0) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"seekButtonsCell"];
@@ -164,7 +220,7 @@
             ABCSwitch *seekButtons = [[NSClassFromString(@"ABCSwitch") alloc] init];
             seekButtons.onTintColor = [UIColor colorWithRed:30.0/255.0 green:150.0/255.0 blue:245.0/255.0 alpha:1.0];
             [seekButtons addTarget:self action:@selector(toggleSeekButtons:) forControlEvents:UIControlEventValueChanged];
-            seekButtons.on = [YTMUltimateDict[@"seekButtons"] boolValue];
+            seekButtons.on = YTMUBool(@"seekButtons");
             cell.accessoryView = seekButtons;
 
             return cell;
@@ -183,7 +239,7 @@
                 }
             }
 
-            seekTime.selectedSegmentIndex = [YTMUltimateDict[@"seekTime"] integerValue];
+            seekTime.selectedSegmentIndex = YTMUInt(@"seekTime");
             [seekTime addTarget:self action:@selector(seekTimeSelect:) forControlEvents:UIControlEventValueChanged];
             [cell.contentView addSubview:seekTime];
             seekTime.translatesAutoresizingMaskIntoConstraints = NO;
@@ -194,6 +250,80 @@
 
             return cell;
         }
+    }
+
+    if (indexPath.section == 4 && indexPath.row == 0) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"sleepTimerCell"];
+        cell.textLabel.text = LOC(@"SLEEP_TIMER");
+        cell.textLabel.adjustsFontSizeToFitWidth = YES;
+
+        UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[LOC(@"OFF"), @"15", @"30", @"45", @"60"]];
+        NSUInteger idx = [@[@0, @15, @30, @45, @60] indexOfObject:@(YTMUInt(@"sleepTimerMinutes"))];
+        control.selectedSegmentIndex = idx == NSNotFound ? 0 : (NSInteger)idx;
+        [control addTarget:self action:@selector(sleepTimerSelect:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = control;
+
+        return cell;
+    }
+
+    if (indexPath.section == 4 && indexPath.row == 1) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"sleepFadeCell"];
+        cell.textLabel.text = LOC(@"SLEEP_TIMER_FADE");
+        cell.textLabel.adjustsFontSizeToFitWidth = YES;
+        cell.detailTextLabel.text = LOC(@"SLEEP_TIMER_FADE_DESC");
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+
+        ABCSwitch *switchControl = [[NSClassFromString(@"ABCSwitch") alloc] init];
+        switchControl.onTintColor = [UIColor colorWithRed:30.0/255.0 green:150.0/255.0 blue:245.0/255.0 alpha:1.0];
+        [switchControl addTarget:self action:@selector(toggleSleepFade:) forControlEvents:UIControlEventValueChanged];
+        switchControl.on = YTMUBool(@"sleepTimerFade");
+        cell.accessoryView = switchControl;
+
+        return cell;
+    }
+
+    if (indexPath.section == 5 && indexPath.row == 0) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"lastfmEnabledCell"];
+        cell.textLabel.text = LOC(@"LASTFM_ENABLED");
+        cell.textLabel.adjustsFontSizeToFitWidth = YES;
+
+        ABCSwitch *switchControl = [[NSClassFromString(@"ABCSwitch") alloc] init];
+        switchControl.onTintColor = [UIColor colorWithRed:30.0/255.0 green:150.0/255.0 blue:245.0/255.0 alpha:1.0];
+        [switchControl addTarget:self action:@selector(toggleLastfm:) forControlEvents:UIControlEventValueChanged];
+        switchControl.on = YTMUBool(@"lastfmEnabled");
+        cell.accessoryView = switchControl;
+
+        return cell;
+    }
+
+    if (indexPath.section == 5) {
+        // Rows 1..3: API key / secret / session key. Tags 2..4 select the
+        // pref key in textFieldDidEndEditing:.
+        NSArray *fields = @[
+            @{@"title": LOC(@"LASTFM_API_KEY"), @"key": @"lastfmApiKey", @"secure": @NO},
+            @{@"title": LOC(@"LASTFM_SECRET"), @"key": @"lastfmSecret", @"secure": @YES},
+            @{@"title": LOC(@"LASTFM_SESSION_KEY"), @"key": @"lastfmSessionKey", @"secure": @YES}
+        ];
+        NSDictionary *field = fields[indexPath.row - 1];
+
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"lastfmFieldCell"];
+        cell.textLabel.text = field[@"title"];
+        cell.textLabel.adjustsFontSizeToFitWidth = YES;
+
+        UITextField *textField = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 160, cell.contentView.frame.size.height)];
+        textField.text = YTMUString(field[@"key"]) ?: @"";
+        textField.font = [UIFont systemFontOfSize:13.0];
+        textField.textAlignment = NSTextAlignmentRight;
+        textField.secureTextEntry = [field[@"secure"] boolValue];
+        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        textField.autocorrectionType = UITextAutocorrectionTypeNo;
+        textField.inputAccessoryView = [self KBToolbar:textField];
+        textField.delegate = self;
+        textField.tag = indexPath.row + 1;
+        cell.accessoryView = textField;
+
+        return cell;
     }
 
     return cell;
@@ -212,70 +342,74 @@
         @{@"key": @"volBar"},
         @{@"key": @"disableAutoRadio"},
         @{@"key": @"skipWarning"},
+        @{@"key": @"offlineAutoplayNext"},
     ];
 
-    NSDictionary *data = settingsData[sender.tag];
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
-
-    [YTMUltimateDict setObject:@([sender isOn]) forKey:data[@"key"]];
-    [defaults setObject:YTMUltimateDict forKey:@"YTMUltimate"];
+    YTMUSetObject(@([sender isOn]), settingsData[sender.tag][@"key"]);
 }
 
 - (void)toggleSBSwitch:(UISwitch *)sender {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
-
-    [YTMUltimateDict setObject:@([sender isOn]) forKey:@"sponsorBlock"];
-    [defaults setObject:YTMUltimateDict forKey:@"YTMUltimate"];
+    YTMUSetObject(@([sender isOn]), @"sponsorBlock");
 }
 
 - (void)controlSbSelect:(UISegmentedControl *)sender {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
-
-    [YTMUltimateDict setObject:@(sender.selectedSegmentIndex) forKey:@"sbSkipMode"];
-    [defaults setObject:YTMUltimateDict forKey:@"YTMUltimate"];
+    YTMUSetObject(@(sender.selectedSegmentIndex), @"sbSkipMode");
 }
 
 - (void)toggleSeekButtons:(UISwitch *)sender {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
-
-    [YTMUltimateDict setObject:@([sender isOn]) forKey:@"seekButtons"];
-    [defaults setObject:YTMUltimateDict forKey:@"YTMUltimate"];
+    YTMUSetObject(@([sender isOn]), @"seekButtons");
 }
 
 - (void)controlSelect:(UISegmentedControl *)sender {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
-
-    [YTMUltimateDict setObject:@(sender.selectedSegmentIndex) forKey:@"audioVideoMode"];
-    [defaults setObject:YTMUltimateDict forKey:@"YTMUltimate"];
+    YTMUSetObject(@(sender.selectedSegmentIndex), @"audioVideoMode");
 }
 
 - (void)seekTimeSelect:(UISegmentedControl *)sender {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
-
-    [YTMUltimateDict setObject:@(sender.selectedSegmentIndex) forKey:@"seekTime"];
-    [defaults setObject:YTMUltimateDict forKey:@"YTMUltimate"];
+    YTMUSetObject(@(sender.selectedSegmentIndex), @"seekTime");
 }
 
-- (void)textFieldDidEndEditing:(UITextField *)textField {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *YTMUltimateDict = [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"YTMUltimate"]];
+- (void)downloadQualitySelect:(UISegmentedControl *)sender {
+    YTMUSetObject(@(sender.selectedSegmentIndex), @"downloadQuality");
+}
 
-    NSArray *emptyVals = @[@"", @"0"];
-    if ([emptyVals containsObject:textField.text]) {
-        [YTMUltimateDict setObject:@(10) forKey:@"sbDuration"];
-    } else {
-        [YTMUltimateDict setObject:@([textField.text integerValue]) forKey:@"sbDuration"];
+- (void)sbCategorySelect:(UISegmentedControl *)sender {
+    YTMUSetObject(@(sender.selectedSegmentIndex), @"sbCategoryMode");
+}
+
+- (void)sleepTimerSelect:(UISegmentedControl *)sender {
+    YTMUSetObject(@[@0, @15, @30, @45, @60][sender.selectedSegmentIndex], @"sleepTimerMinutes");
+}
+
+- (void)toggleSleepFade:(UISwitch *)sender {
+    YTMUSetObject(@([sender isOn]), @"sleepTimerFade");
+}
+
+- (void)toggleLastfm:(UISwitch *)sender {
+    YTMUSetObject(@([sender isOn]), @"lastfmEnabled");
+}
+
+// Text field tags: 0 = sbDuration, 1 = playbackSpeed, 2..4 = Last.fm keys.
+- (void)textFieldDidEndEditing:(UITextField *)textField {
+    if (textField.tag == 1) {
+        NSString *text = [textField.text stringByReplacingOccurrencesOfString:@"," withString:@"."];
+        double speed = [text doubleValue];
+        // Empty / 1.0 means "don't touch playback speed" (stored as 0).
+        speed = (speed == 0 || speed == 1.0) ? 0 : MIN(MAX(speed, 0.25), 3.0);
+        YTMUSetObject(@(speed), @"playbackSpeed");
+        textField.text = speed > 0 ? [NSString stringWithFormat:@"%g", speed] : @"";
+        return;
     }
 
-    [defaults setObject:YTMUltimateDict forKey:@"YTMUltimate"];
+    if (textField.tag >= 2) {
+        NSString *key = @[@"lastfmApiKey", @"lastfmSecret", @"lastfmSessionKey"][textField.tag - 2];
+        NSString *value = [textField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        YTMUSetObject(value.length ? value : nil, key);
+        return;
+    }
 
-    textField.text = [NSString stringWithFormat:@"%ld", [YTMUltimateDict[@"sbDuration"] integerValue]];
+    NSArray *emptyVals = @[@"", @"0"];
+    YTMUSetObject(@([emptyVals containsObject:textField.text] ? 10 : [textField.text integerValue]), @"sbDuration");
+    textField.text = [NSString stringWithFormat:@"%ld", (long)YTMUInt(@"sbDuration")];
 }
 
 - (UIView *)KBToolbar:(UITextField *)textField {
