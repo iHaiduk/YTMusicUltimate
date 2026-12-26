@@ -70,7 +70,7 @@
             }
         }
 
-        startupPage.selectedSegmentIndex = YTMUInt(@"startupPage");
+        startupPage.selectedSegmentIndex = MIN(MAX(YTMUInt(@"startupPage"), 0), 4);
         [startupPage addTarget:self action:@selector(startupPageSelect:) forControlEvents:UIControlEventValueChanged];
         [cell.contentView addSubview:startupPage];
         startupPage.translatesAutoresizingMaskIntoConstraints = NO;

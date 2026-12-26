@@ -1,4 +1,5 @@
 #import "YTMUltimateSettingsController.h"
+#import <math.h>
 #import "../Utils/YTMUPrefs.h"
 
 @implementation YTMUltimateSettingsController
@@ -313,7 +314,14 @@
     NSData *data = [NSJSONSerialization dataWithJSONObject:YTMUAllPrefs()
                                                    options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
                                                      error:nil];
-    if (!data) return;
+    if (!data) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:LOC(@"WARNING")
+                                                                       message:LOC(@"EXPORT_FAILED")
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CLOSE") style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     [UIPasteboard generalPasteboard].string = json;
     UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[json] applicationActivities:nil];
@@ -323,16 +331,44 @@
 
 - (void)importSettings {
     NSString *json = [UIPasteboard generalPasteboard].string;
-    id parsed = json ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
-
-    // Only a flat dictionary of strings/numbers is a valid prefs export.
-    BOOL valid = [parsed isKindOfClass:[NSDictionary class]];
+    // Sanitize: known keys only, right types, clamped ranges, finite
+    // numbers, bounded size — an import must not poison prefs.
+    NSSet *stringKeys = [NSSet setWithArray:@[@"lastfmApiKey", @"lastfmSecret", @"lastfmSessionKey"]];
+    NSDictionary *intRanges = @{@"audioVideoMode": @1, @"downloadQuality": @2, @"sbSkipMode": @1,
+                                @"sbCategoryMode": @1, @"seekTime": @4, @"startupPage": @4, @"sbDuration": @60};
+    NSSet *boolKeys = [NSSet setWithArray:@[@"YTMUltimateIsEnabled", @"backgroundPlayback", @"disableAutoRadio",
+        @"downloadAudio", @"downloadCoverImage", @"hideCastButton", @"hideDownloadsTab", @"hideExploreTab",
+        @"hideFilterButton", @"hideHistoryButton", @"hideHomeTab", @"hideLibraryTab", @"hideSamplesTab",
+        @"lastfmEnabled", @"lowContrast", @"noAds", @"noStickyHeaders", @"noTabBarLabels", @"offlineAutoplayNext",
+        @"oledKeyboard", @"oledTheme", @"playbackRateButton", @"premiumWorkaround", @"seekButtons",
+        @"selectableLyrics", @"skipWarning", @"sleepTimerFade", @"sponsorBlock", @"volBar"]];
+    NSMutableDictionary *prefs = [NSMutableDictionary dictionary];
+    id parsed = (json && json.length <= 65536)
+        ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]
+        : nil;
+    BOOL valid = [parsed isKindOfClass:[NSDictionary class]] && [parsed count] <= 128;
     if (valid) {
-        for (id value in [parsed allValues]) {
-            if (![value isKindOfClass:[NSString class]] && ![value isKindOfClass:[NSNumber class]]) {
-                valid = NO;
-                break;
+        for (NSString *key in parsed) {
+            id value = parsed[key];
+            if ([stringKeys containsObject:key]) {
+                if (![value isKindOfClass:[NSString class]] || [value length] > 512) { valid = NO; break; }
+                prefs[key] = value;
+            } else if ([boolKeys containsObject:key]) {
+                if (![value isKindOfClass:[NSNumber class]]) { valid = NO; break; }
+                prefs[key] = @([value boolValue]);
+            } else if (intRanges[key]) {
+                if (![value isKindOfClass:[NSNumber class]] || !isfinite([value doubleValue])) { valid = NO; break; }
+                prefs[key] = @(MIN(MAX([value integerValue], 0), [intRanges[key] integerValue]));
+            } else if ([key isEqualToString:@"sleepTimerMinutes"]) {
+                if (![value isKindOfClass:[NSNumber class]]) { valid = NO; break; }
+                prefs[key] = [@[@0, @15, @30, @45, @60] containsObject:@([value integerValue])]
+                    ? @([value integerValue]) : @0;
+            } else if ([key isEqualToString:@"playbackSpeed"]) {
+                if (![value isKindOfClass:[NSNumber class]] || !isfinite([value doubleValue])) { valid = NO; break; }
+                double speed = [value doubleValue];
+                prefs[key] = (speed == 0 || speed == 1.0) ? @0 : @(MIN(MAX(speed, 0.25), 3.0));
             }
+            // Unknown keys are dropped, not stored.
         }
     }
 
@@ -345,13 +381,12 @@
         return;
     }
 
-    NSString *message = [NSString stringWithFormat:LOC(@"IMPORT_CONFIRM"), (long)[parsed count]];
+    NSString *message = [NSString stringWithFormat:LOC(@"IMPORT_CONFIRM"), (long)[prefs count]];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LOC(@"IMPORT_SETTINGS")
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL") style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:LOC(@"YES") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        NSMutableDictionary *prefs = [NSMutableDictionary dictionaryWithDictionary:parsed];
         // Never let an import flip the master switch: keep the current value.
         id master = YTMUAllPrefs()[@"YTMUltimateIsEnabled"];
         if (master) prefs[@"YTMUltimateIsEnabled"] = master;

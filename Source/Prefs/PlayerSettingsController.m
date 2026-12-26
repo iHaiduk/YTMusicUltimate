@@ -101,7 +101,7 @@
         cell.textLabel.text = LOC(@"AV_DEFAULT_MODE");
 
         UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[[UIImage systemImageNamed:@"music.note"], [UIImage systemImageNamed:@"film"]]];
-        control.selectedSegmentIndex = YTMUInt(@"audioVideoMode");
+        control.selectedSegmentIndex = MIN(MAX(YTMUInt(@"audioVideoMode"), 0), 1);
         [control addTarget:self action:@selector(controlSelect:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = control;
 
@@ -170,7 +170,7 @@
             cell.textLabel.text = LOC(@"SB_BEHAVIOR");
 
             UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[LOC(@"SB_SKIP"), LOC(@"SB_ASK")]];
-            control.selectedSegmentIndex = YTMUInt(@"sbSkipMode");
+            control.selectedSegmentIndex = MIN(MAX(YTMUInt(@"sbSkipMode"), 0), 1);
             [control addTarget:self action:@selector(controlSbSelect:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = control;
 
@@ -239,7 +239,7 @@
                 }
             }
 
-            seekTime.selectedSegmentIndex = YTMUInt(@"seekTime");
+            seekTime.selectedSegmentIndex = MIN(MAX(YTMUInt(@"seekTime"), 0), 4);
             [seekTime addTarget:self action:@selector(seekTimeSelect:) forControlEvents:UIControlEventValueChanged];
             [cell.contentView addSubview:seekTime];
             seekTime.translatesAutoresizingMaskIntoConstraints = NO;

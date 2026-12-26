@@ -149,3 +149,4 @@
 "SAFE_MODE" = "Safe mode is on";
 "SAFE_MODE_DESC" = "Tweak disabled after repeated crashes. Tap to reset";
 "SAFE_MODE_RESET_CONFIRM" = "Turn safe mode off and re-enable the tweak?";
+"EXPORT_FAILED" = "Export failed: settings contain a value that cannot be exported.";
