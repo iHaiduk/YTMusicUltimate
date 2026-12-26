@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #import "Headers/Localization.h"
 #import "Headers/YTMToastController.h"
 #import "Headers/YTPlayerViewController.h"
@@ -8,32 +9,81 @@
 #define ytmuBool(key) YTMUBool(key)
 #define ytmuInt(key) YTMUInt(key)
 
+// sbCategoryMode: 0 = music_offtopic only (previous behavior),
+// 1 = all skip categories. poi_highlight/full are not skip segments
+// (actionType poi/full; the API defaults to actionType=skip), so they
+// are never requested.
+static NSArray<NSString *> *YTMUSBCategories(void) {
+    if (ytmuInt(@"sbCategoryMode") == 1) {
+        return @[@"sponsor", @"selfpromo", @"interaction", @"intro",
+                 @"outro", @"preview", @"music_offtopic", @"filler"];
+    }
+    return @[@"music_offtopic"];
+}
+
+// First 4 hex chars of SHA-256(videoID) for the privacy-preserving
+// /api/skipSegments/:sha256HashPrefix endpoint (4-32 allowed, 4
+// recommended by the SponsorBlock API docs), so the videoID itself
+// never reaches the server. Hex formatting adapted from YouMod's
+// SponsorBlockMenu.x hash helper (GPLv3).
+static NSString *YTMUSBHashPrefix(NSString *videoID) {
+    NSData *data = [videoID dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    return [NSString stringWithFormat:@"%02x%02x", digest[0], digest[1]];
+}
+
 %hook YTPlayerViewController
 %property (nonatomic, strong) NSMutableDictionary *sponsorBlockValues;
 
 - (void)playbackController:(id)arg1 didActivateVideo:(id)arg2 withPlaybackData:(id)arg3 {
     %orig;
 
-    if (!ytmuBool(@"sponsorBlock")) return;
+    if (!YTMUEnabled() || !ytmuBool(@"sponsorBlock")) return;
+
+    NSString *videoID = self.currentVideoID;
+    if (![videoID isKindOfClass:[NSString class]] || videoID.length == 0) return;
 
     self.sponsorBlockValues = [NSMutableDictionary dictionary];
 
-    NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"https://sponsor.ajay.app/api/skipSegments?videoID=%@&categories=%@", self.currentVideoID, @"%5B%22music_offtopic%22%5D"]]];
+    NSString *categories = [NSString stringWithFormat:@"%%5B%%22%@%%22%%5D",
+        [YTMUSBCategories() componentsJoinedByString:@"%22%2C%22"]];
+    NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:
+        [NSString stringWithFormat:@"https://sponsor.ajay.app/api/skipSegments/%@?categories=%@",
+            YTMUSBHashPrefix(videoID), categories]]];
 
     [[[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        if (!error) {
-            NSDictionary *jsonResponse = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if ([NSJSONSerialization isValidJSONObject:jsonResponse]) {
-                NSMutableDictionary *segments = [NSMutableDictionary dictionary];
-                for (NSDictionary *segmentDict in jsonResponse) {
-                    NSString *uuid = segmentDict[@"UUID"];
-                    [segments setObject:@(1) forKey:uuid];
-                }
+        // Ignore stale responses: the track may have changed (or the
+        // values dict been reset for a new track) while in flight.
+        if (error || !data || ![videoID isEqual:self.currentVideoID]) return;
 
-                [self.sponsorBlockValues setObject:jsonResponse forKey:self.currentVideoID];
-                [self.sponsorBlockValues setObject:segments forKey:@"segments"];
+        // Prefix response: [{videoID, segments: [{UUID, category, segment, ...}]}].
+        // A miss returns 404 with a plain-text body, so validate every level.
+        id jsonResponse = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![jsonResponse isKindOfClass:[NSArray class]]) return;
+
+        NSArray *videoSegments = nil;
+        for (id entry in jsonResponse) {
+            if ([entry isKindOfClass:[NSDictionary class]]
+                && [entry[@"videoID"] isEqual:videoID]
+                && [entry[@"segments"] isKindOfClass:[NSArray class]]) {
+                videoSegments = entry[@"segments"];
+                break;
             }
         }
+        if (!videoSegments) return;
+
+        NSMutableDictionary *segments = [NSMutableDictionary dictionary];
+        for (id segmentDict in videoSegments) {
+            if (![segmentDict isKindOfClass:[NSDictionary class]]) continue;
+            NSString *uuid = segmentDict[@"UUID"];
+            if ([uuid isKindOfClass:[NSString class]]) {
+                [segments setObject:@(1) forKey:uuid];
+            }
+        }
+
+        [self.sponsorBlockValues setObject:videoSegments forKey:videoID];
+        [self.sponsorBlockValues setObject:segments forKey:@"segments"];
     }] resume];
 }
 
@@ -51,16 +101,27 @@
 
 %new
 - (void)skipSegment {
-    if (ytmuBool(@"sponsorBlock") && [NSJSONSerialization isValidJSONObject:self.sponsorBlockValues]) {
-        NSDictionary *sponsorBlockValues = [self.sponsorBlockValues objectForKey:self.currentVideoID];
+    if (YTMUEnabled() && ytmuBool(@"sponsorBlock")
+        && [self.sponsorBlockValues isKindOfClass:[NSDictionary class]]
+        && self.currentVideoID) {
+        NSArray *sponsorBlockValues = [self.sponsorBlockValues objectForKey:self.currentVideoID];
         NSMutableDictionary *segmentSkipValues = [self.sponsorBlockValues objectForKey:@"segments"];
+        if (![sponsorBlockValues isKindOfClass:[NSArray class]]
+            || ![segmentSkipValues isKindOfClass:[NSMutableDictionary class]]) return;
+
+        NSArray<NSString *> *categories = YTMUSBCategories();
 
         for (NSDictionary *jsonDictionary in sponsorBlockValues) {
+            if (![jsonDictionary isKindOfClass:[NSDictionary class]]) continue;
             NSString *uuid = [jsonDictionary objectForKey:@"UUID"];
+            NSArray *segment = [jsonDictionary objectForKey:@"segment"];
+            if (![uuid isKindOfClass:[NSString class]]
+                || ![segment isKindOfClass:[NSArray class]] || segment.count < 2) continue;
+
             NSNumber *segmentSkipValue = [segmentSkipValues objectForKey:uuid];
 
             if (segmentSkipValue && [segmentSkipValue isEqual:@(1)]
-                && [[jsonDictionary objectForKey:@"category"] isEqual:@"music_offtopic"]
+                && [categories containsObject:[jsonDictionary objectForKey:@"category"]]
                 && self.currentVideoMediaTime >= [[jsonDictionary objectForKey:@"segment"][0] floatValue]
                 && self.currentVideoMediaTime <= ([[jsonDictionary objectForKey:@"segment"][1] floatValue] - 1)) {
 
@@ -99,4 +160,5 @@
 %ctor {
     if (!YTMUAllPrefs()[@"sbSkipMode"]) YTMUSetObject(@(0), @"sbSkipMode");
     if (!YTMUAllPrefs()[@"sbDuration"]) YTMUSetObject(@(10), @"sbDuration");
+    if (!YTMUAllPrefs()[@"sbCategoryMode"]) YTMUSetObject(@(0), @"sbCategoryMode");
 }
