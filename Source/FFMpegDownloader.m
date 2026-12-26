@@ -1,6 +1,7 @@
 #import "FFMpegDownloader.h"
 #import "Utils/YTMUPrefs.h"
 #import "Utils/YTMUBackgroundDownload.h"
+#import "Utils/YTMUDownloadBanner.h"
 
 // Download queue: MobileFFmpeg execution is global, so jobs run strictly
 // one at a time. Each job is @{@"downloader": FFMpegDownloader, @"url": …};
@@ -15,6 +16,7 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
 - (void)runDownload:(NSString *)audioURL;
 - (void)finishDownload;
 - (void)downloadAudioLegacy:(NSString *)audioURL;
+- (void)showBannerWithProgress:(float)progress;
 @end
 
 @implementation FFMpegDownloader {
@@ -41,21 +43,15 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
     BOOL background = YTMUAllPrefs()[@"backgroundDownload"] == nil || YTMUBool(@"backgroundDownload");
     if (background && self.tempName.length > 0) {
         self.backgroundJobID = self.tempName;
-        if (!self.hud) self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
-        self.hud.mode = MBProgressHUDModeAnnularDeterminate;
-        self.hud.progress = 0;
-        self.hud.label.text = LOC(@"DOWNLOADING");
-        [self.hud.button setTitle:LOC(@"CANCEL") forState:UIControlStateNormal];
-        [self.hud.button removeTarget:nil action:NULL forControlEvents:UIControlEventTouchUpInside];
-        [self.hud.button addTarget:self action:@selector(cancelDownloading:) forControlEvents:UIControlEventTouchUpInside];
         // The manager retains owner (self) until a terminal state, so
-        // the HUD Cancel target and this fallback stay alive.
+        // the banner Cancel handler and this fallback stay alive.
         [[YTMUBackgroundDownloadManager sharedManager]
             enqueueJobWithID:self.tempName
                    mediaName:self.mediaName
                     duration:self.duration
                  playlistURL:audioURL
-                         hud:self.hud
+                       title:self.trackTitle
+                      artist:self.trackArtist
                        owner:self
                     fallback:^{
                         self.backgroundJobID = nil;
@@ -75,9 +71,9 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
     }
     [YTMUDownloadQueue addObject:@{@"downloader": self, @"url": audioURL}];
     if (YTMUDownloadBusy) {
-        // No second HUD: the running job's HUD shows how many are in line.
+        // One banner for the queue: refresh it with the new count.
         FFMpegDownloader *running = YTMUDownloadQueue.firstObject[@"downloader"];
-        running.hud.label.text = [NSString stringWithFormat:@"%@ (%lu)", LOC(@"DOWNLOADING"), (unsigned long)YTMUDownloadQueue.count];
+        [running showBannerWithProgress:-1];
         return;
     }
     YTMUDownloadBusy = YES;
@@ -100,6 +96,15 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
     }
 }
 
+- (void)showBannerWithProgress:(float)progress {
+    __weak typeof(self) weakSelf = self;
+    [[YTMUDownloadBanner sharedBanner] showProgressForJobID:self.tempName ?: self.mediaName
+                                                      title:self.mediaName
+                                                   progress:progress
+                                                 queueCount:YTMUDownloadQueue.count
+                                              cancelHandler:^{ [weakSelf cancelDownloading:nil]; }];
+}
+
 - (void)runDownload:(NSString *)audioURL {
     statistics = nil;
     finished = NO;
@@ -108,13 +113,7 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
     [MobileFFmpegConfig resetStatistics];
     [self setActive]; // synchronously: async left delegates on the previous job
 
-    if (!self.hud) self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
-    self.hud.mode = MBProgressHUDModeAnnularDeterminate;
-    self.hud.progress = 0;
-    self.hud.detailsLabel.text = nil;
-    self.hud.label.text = YTMUDownloadQueue.count > 1
-        ? [NSString stringWithFormat:@"%@ (%lu)", LOC(@"DOWNLOADING"), (unsigned long)YTMUDownloadQueue.count]
-        : LOC(@"DOWNLOADING");
+    [self showBannerWithProgress:0];
 
     NSURL *documentsURL = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
     NSURL *destinationURL = [documentsURL URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.m4a", self.tempName]];
@@ -127,13 +126,32 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSString *quotedURL = [audioURL stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
         NSString *quotedPath = [destinationURL.path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+        NSString *metadata = YTMUFFmpegMetadataArguments(self.trackTitle, self.trackArtist, nil);
+        NSURL *coverURL = nil;
+        if (self.artworkData.length > 0) {
+            coverURL = [destinationURL URLByAppendingPathExtension:@"cover.jpg"];
+            [self.artworkData writeToURL:coverURL atomically:YES];
+        }
         [YTMUFFmpegLock() lock];
-        int returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:@"-i '%@' -c copy '%@'", quotedURL, quotedPath]];
+        int returnCode = -1;
+        if (coverURL) {
+            NSString *quotedCover = [coverURL.path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+            returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:
+                @"-y -i '%@' -i '%@' -map 0:a -map 1:v -c copy -disposition:v attached_pic %@ '%@'",
+                quotedURL, quotedCover, metadata, quotedPath]];
+            if (returnCode != RETURN_CODE_SUCCESS) {
+                [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
+            }
+        }
+        if (returnCode != RETURN_CODE_SUCCESS && returnCode != RETURN_CODE_CANCEL) {
+            // Cover/metadata must never fail the download itself.
+            returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:@"-y -i '%@' -c copy %@ '%@'", quotedURL, metadata, quotedPath]];
+        }
         [YTMUFFmpegLock() unlock];
+        if (coverURL) [[NSFileManager defaultManager] removeItemAtURL:coverURL error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
             self->finished = YES;
             if (returnCode == RETURN_CODE_SUCCESS) {
-                [self.hud hideAnimated:YES];
                 // Keep the previous file until the new one is in place.
                 NSURL *backupURL = [outputURL URLByAppendingPathExtension:@"bak"];
                 [[NSFileManager defaultManager] removeItemAtURL:backupURL error:nil];
@@ -142,52 +160,29 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
                 BOOL isMoved = [[NSFileManager defaultManager] moveItemAtURL:destinationURL toURL:outputURL error:nil];
                 if (isMoved) {
                     [[NSFileManager defaultManager] removeItemAtURL:backupURL error:nil];
-                } else if (hadPrevious) {
-                    [[NSFileManager defaultManager] moveItemAtURL:backupURL toURL:outputURL error:nil];
-                }
-
-                if (isMoved) {
                     [[NSNotificationCenter defaultCenter] postNotificationName:@"ReloadDataNotification" object:nil];
-                    self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
-                    self.hud.mode = MBProgressHUDModeCustomView;
-                    self.hud.label.text = LOC(@"DONE");
-                    self.hud.label.numberOfLines = 0;
-
-                    UIImageView *checkmarkImageView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:@"checkmark"]];
-                    checkmarkImageView.contentMode = UIViewContentModeScaleAspectFit;
-                    self.hud.customView = checkmarkImageView;
-
-                    [self.hud hideAnimated:YES afterDelay:YTMUDownloadQueue.count > 1 ? 1.0 : 3.0];
+                    [[YTMUDownloadBanner sharedBanner] showDoneForJobID:self.tempName ?: self.mediaName title:self.mediaName];
                 } else {
-                    self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
-                    self.hud.mode = MBProgressHUDModeCustomView;
-                    [self.hud.button setTitle:nil forState:UIControlStateNormal];
-                    self.hud.label.text = LOC(@"OOPS");
-                    self.hud.customView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:@"xmark"]];
-                    [self.hud hideAnimated:YES afterDelay:3.0];
+                    if (hadPrevious) {
+                        [[NSFileManager defaultManager] moveItemAtURL:backupURL toURL:outputURL error:nil];
+                    }
+                    [[YTMUDownloadBanner sharedBanner] showErrorForJobID:self.tempName ?: self.mediaName title:self.mediaName message:nil];
                 }
             } else if (returnCode == RETURN_CODE_CANCEL) {
-                [self.hud hideAnimated:YES];
+                [[YTMUDownloadBanner sharedBanner] hide];
 
                 [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
             } else {
-                if (self.hud && self.hud.mode == MBProgressHUDModeAnnularDeterminate) {
-                    self.hud.mode = MBProgressHUDModeCustomView;
-                    [self.hud.button setTitle:nil forState:UIControlStateNormal];
-                    self.hud.label.text = LOC(@"OOPS");
-                    self.hud.label.numberOfLines = 0;
-
-                    UIImageView *checkmarkImageView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:@"xmark"]];
-                    checkmarkImageView.contentMode = UIViewContentModeScaleAspectFit;
-                    self.hud.customView = checkmarkImageView;
-
-                    [self.hud hideAnimated:YES afterDelay:3.0];
-                    [UIPasteboard generalPasteboard].string = [NSString stringWithFormat:@"Command execution failed with rc=%d and output=%@.\n", returnCode, [MobileFFmpegConfig getLastCommandOutput]];
-                }
-
+                [[YTMUDownloadBanner sharedBanner] showErrorForJobID:self.tempName ?: self.mediaName title:self.mediaName message:nil];
+                [UIPasteboard generalPasteboard].string = [NSString stringWithFormat:@"Command execution failed with rc=%d and output=%@.\n", returnCode, [MobileFFmpegConfig getLastCommandOutput]];
                 [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
             }
-            [self finishDownload];
+            if (YTMUDownloadQueue.count > 1 && returnCode != RETURN_CODE_CANCEL) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ [self finishDownload]; });
+            } else {
+                [self finishDownload];
+            }
         });
     });
 }
@@ -204,45 +199,11 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
 }
 
 - (void)updateProgressDialog {
-    if (statistics == nil) {
-        return;
-    }
-
+    if (statistics == nil || self.duration <= 0) return;
     int timeInMilliseconds = [statistics getTime];
     if (timeInMilliseconds > 0) {
-        double totalVideoDuration = self.duration;
-        double timeInSeconds = timeInMilliseconds / 1000.0;
-        double percentage = timeInSeconds / totalVideoDuration;
-
-        if (self.hud && self.hud.mode == MBProgressHUDModeAnnularDeterminate) {
-            self.hud.progress = percentage;
-            self.hud.detailsLabel.text = [NSString stringWithFormat:@"%d%%", (int)(percentage * 100)];
-            [self.hud.button setTitle:LOC(@"CANCEL") forState:UIControlStateNormal];
-            if (self.hud.button.tag != 997) {
-                self.hud.button.tag = 997;
-                [self.hud.button addTarget:self action:@selector(cancelDownloading:) forControlEvents:UIControlEventTouchUpInside];
-            }
-
-            UIButton *cancelButton = [UIButton buttonWithType:UIButtonTypeSystem];
-            [cancelButton setTag:998];
-            UIImage *cancelImage = [[UIImage systemImageNamed:@"x.circle"] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-            [cancelButton setImage:cancelImage forState:UIControlStateNormal];
-            [cancelButton setTintColor:[[UIColor labelColor] colorWithAlphaComponent:0.7]];
-            [cancelButton addTarget:self action:@selector(cancelHUD:) forControlEvents:UIControlEventTouchUpInside];
-
-            UIView *buttonSuperview = self.hud.button.superview;
-            if (![buttonSuperview viewWithTag:998]) {
-                [buttonSuperview addSubview:cancelButton];
-
-                cancelButton.translatesAutoresizingMaskIntoConstraints = NO;
-                [NSLayoutConstraint activateConstraints:@[
-                    [cancelButton.topAnchor constraintEqualToAnchor:buttonSuperview.topAnchor constant:5.0],
-                    [cancelButton.leadingAnchor constraintEqualToAnchor:buttonSuperview.leadingAnchor constant:5.0],
-                    [cancelButton.widthAnchor constraintEqualToConstant:17.0],
-                    [cancelButton.heightAnchor constraintEqualToConstant:17.0]
-                ]];
-            }
-        }
+        double percentage = (timeInMilliseconds / 1000.0) / self.duration;
+        [self showBannerWithProgress:(float)MIN(MAX(percentage, 0), 1)];
     }
 }
 
@@ -250,7 +211,7 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
     if (self.backgroundJobID) {
         [[YTMUBackgroundDownloadManager sharedManager] cancelJobWithID:self.backgroundJobID];
         self.backgroundJobID = nil;
-        [self.hud hideAnimated:YES];
+        [[YTMUDownloadBanner sharedBanner] hide];
         return;
     }
     if (finished || YTMUDownloadQueue.firstObject[@"downloader"] != self) return;
@@ -261,10 +222,6 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
     });
 }
 
-- (void)cancelHUD:(UIButton *)sender {
-    [self.hud hideAnimated:YES];
-}
-
 - (void)downloadImage:(NSURL *)link {
     if (!link) return;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -272,34 +229,13 @@ static NSUInteger YTMUDownloadCurrentJob; // guards async cancel vs next job
         UIImage *image = [UIImage imageWithData:imageData];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (image) UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil);
-            self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
-            self.hud.mode = MBProgressHUDModeCustomView;
-            self.hud.label.text = image ? LOC(@"SAVED_TO_PHOTOS") : LOC(@"OOPS");
-
-            UIImageView *checkmarkImageView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:image ? @"checkmark" : @"xmark"]];
-            checkmarkImageView.contentMode = UIViewContentModeScaleAspectFit;
-            self.hud.customView = checkmarkImageView;
-
-            [self.hud hideAnimated:YES afterDelay:2.0];
+            if (image) {
+                [[YTMUDownloadBanner sharedBanner] showDoneForJobID:@"cover" title:LOC(@"SAVED_TO_PHOTOS")];
+            } else {
+                [[YTMUDownloadBanner sharedBanner] showErrorForJobID:@"cover" title:nil message:nil];
+            }
         });
     });
-}
-
-- (UIImage *)imageWithSystemIconNamed:(NSString *)iconName {
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(36, 36)];
-    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull rendererContext) {
-        UIImage *iconImage = [UIImage systemImageNamed:iconName];
-        UIView *imageView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 36, 36)];
-        UIImageView *iconImageView = [[UIImageView alloc] initWithImage:iconImage];
-        iconImageView.contentMode = UIViewContentModeScaleAspectFit;
-        iconImageView.clipsToBounds = YES;
-        iconImageView.tintColor = [[UIColor labelColor] colorWithAlphaComponent:0.7f];
-        iconImageView.frame = imageView.bounds;
-
-        [imageView addSubview:iconImageView];
-        [imageView.layer renderInContext:rendererContext.CGContext];
-    }];
-    return image;
 }
 
 - (void)shareMedia:(NSURL *)mediaURL {

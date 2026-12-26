@@ -155,3 +155,8 @@
 "BACKGROUND_DOWNLOAD_DESC" = "Загрузки продолжаются при заблокированном экране и свёрнутом приложении";
 "DOWNLOAD_DONE" = "Загрузка завершена";
 "DOWNLOAD_FAILED" = "Загрузка не удалась";
+"DOWNLOAD_QUEUE_COUNT" = "ещё %lu в очереди";
+"ARTISTS" = "Исполнители";
+"ALL_SONGS" = "Все песни";
+"TRACK_COUNT" = "%lu треков";
+"UNKNOWN_ARTIST" = "Неизвестный исполнитель";

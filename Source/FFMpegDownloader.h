@@ -4,11 +4,12 @@
 #import "Utils/MobileFFmpeg/MobileFFmpegConfig.h"
 #import "Utils/MobileFFmpeg/MobileFFmpeg.h"
 #import "Utils/MobileFFmpeg/MobileFFprobe.h"
-#import "Utils/MBProgressHUD/MBProgressHUD.h"
 #import "Headers/Localization.h"
 
 @interface FFMpegDownloader : NSObject <LogDelegate, StatisticsDelegate>
-@property (nonatomic, strong) MBProgressHUD *hud;
+@property (nonatomic, strong) NSString *trackTitle;
+@property (nonatomic, strong) NSString *trackArtist;
+@property (nonatomic, strong) NSData *artworkData;
 @property (nonatomic, strong) NSString *tempName;
 @property (nonatomic, strong) NSString *mediaName;
 @property (nonatomic) NSInteger duration;

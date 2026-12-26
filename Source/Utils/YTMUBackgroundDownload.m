@@ -1,5 +1,6 @@
 #import "YTMUBackgroundDownload.h"
 #import "YTMUPrefs.h"
+#import "YTMUDownloadBanner.h"
 #import "../Headers/Localization.h"
 #import "MobileFFmpeg/MobileFFmpeg.h"
 #import "MobileFFmpeg/MobileFFmpegConfig.h"
@@ -13,6 +14,23 @@ NSLock *YTMUFFmpegLock(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
     return lock;
+}
+
+static NSString *YTMUShellEscaped(NSString *value) {
+    NSString *clean = [[value stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+                       stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+    return [clean stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+}
+
+NSString *YTMUFFmpegMetadataArguments(NSString *title, NSString *artist, NSString *album) {
+    NSMutableString *args = [NSMutableString string];
+    if (title.length > 0) [args appendFormat:@"-metadata title='%@' ", YTMUShellEscaped(title)];
+    if (artist.length > 0) {
+        [args appendFormat:@"-metadata artist='%@' -metadata album_artist='%@' ",
+         YTMUShellEscaped(artist), YTMUShellEscaped(artist)];
+    }
+    if (album.length > 0) [args appendFormat:@"-metadata album='%@' ", YTMUShellEscaped(album)];
+    return args;
 }
 
 // taskDescription is "base64(jobID)|generation|index": jobIDs can
@@ -30,15 +48,15 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 @interface YTMUBackgroundDownloadManager () <NSURLSessionDownloadDelegate>
 @property (nonatomic, strong) NSURLSession *session;
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *jobs; // persisted queue, main thread only
-@property (nonatomic, strong) NSMutableDictionary<NSString *, MBProgressHUD *> *huds;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, void (^)(void)> *fallbacks;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *retries;
 @property (nonatomic, strong) NSMutableArray<void (^)(void)> *backgroundCompletionHandlers;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *owners;
 @property (nonatomic, strong) NSMutableSet<NSString *> *reconciling;
-@property (nonatomic) NSTimeInterval lastHUDUpdate;
+@property (nonatomic) NSTimeInterval lastBannerUpdate;
 @property (nonatomic) BOOL muxing;
 @property (nonatomic, strong) NSMutableSet<NSString *> *preparing;
+- (void)updateBannerForJob:(NSDictionary *)job;
 @end
 
 @implementation YTMUBackgroundDownloadManager
@@ -72,7 +90,6 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
     self = [super init];
     if (self) {
         _jobs = [NSMutableArray array];
-        _huds = [NSMutableDictionary dictionary];
         _fallbacks = [NSMutableDictionary dictionary];
         _retries = [NSMutableDictionary dictionary];
         _preparing = [NSMutableSet set];
@@ -222,7 +239,8 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                mediaName:(NSString *)mediaName
                 duration:(NSInteger)duration
              playlistURL:(NSString *)playlistURL
-                     hud:(MBProgressHUD *)hud
+                   title:(NSString *)title
+                  artist:(NSString *)artist
                    owner:(id)owner
                 fallback:(void (^)(void))fallback {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -231,20 +249,16 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
             return;
         }
         if ([self jobWithID:jobID]) { // already queued: dedup
-            if (self.huds[jobID] && hud && self.huds[jobID] != hud) {
-                [hud hideAnimated:NO]; // do not orphan a second HUD
-            } else if (hud) {
-                self.huds[jobID] = hud;
-            }
             if (owner) self.owners[jobID] = owner;
-            [self updateHUDForJob:[self jobWithID:jobID]];
+            [self updateBannerForJob:[self jobWithID:jobID]];
             return;
         }
-        if (hud) self.huds[jobID] = hud;
         if (owner) self.owners[jobID] = owner;
         NSMutableDictionary *job = [@{
             @"id": jobID,
             @"mediaName": mediaName ?: jobID,
+            @"title": title ?: @"",
+            @"artist": artist ?: @"",
             @"playlistURL": playlistURL,
             @"duration": @(duration),
             @"status": @"pending",
@@ -258,7 +272,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         if (fallback) self.fallbacks[jobID] = fallback;
         [self saveQueue];
         [self requestNotificationPermissionIfNeeded];
-        [self updateHUDForJob:job];
+        [self updateBannerForJob:job];
         [self processQueue];
     });
 }
@@ -276,7 +290,6 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         }];
         [[NSFileManager defaultManager] removeItemAtURL:[self partsURLForJob:job] error:nil];
         [self.jobs removeObject:job];
-        [self.huds removeObjectForKey:jobID];
         [self.owners removeObjectForKey:jobID];
         [self.fallbacks removeObjectForKey:jobID];
         [self saveQueue];
@@ -415,7 +428,6 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 void (^fallback)(void) = self.fallbacks[job[@"id"]];
                 [self.jobs removeObject:job];
                 [self.fallbacks removeObjectForKey:job[@"id"]];
-                [self.huds removeObjectForKey:job[@"id"]];
                 [self.owners removeObjectForKey:job[@"id"]];
                 [self saveQueue];
                 if (fallback) fallback();
@@ -470,7 +482,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 task.taskDescription = desc;
                 [task resume];
             }
-            [self updateHUDForJob:job];
+            [self updateBannerForJob:job];
         });
     }];
 }
@@ -493,7 +505,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
     self.muxing = YES;
     job[@"status"] = @"muxing";
     [self saveQueue];
-    [self updateHUDForJob:job];
+    [self updateBannerForJob:job];
 
     __block UIBackgroundTaskIdentifier bgTask =
         [[UIApplication sharedApplication] beginBackgroundTaskWithName:@"YTMUMuxDownload"
@@ -528,15 +540,45 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
         if (concatOK) {
             NSString *in = [concatURL.path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
             NSString *out = [destinationURL.path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+            // Title/artist persisted with the job; older queued jobs
+            // only have mediaName "Artist - Title" to split.
+            NSString *metaTitle = snapshot[@"title"];
+            NSString *metaArtist = snapshot[@"artist"];
+            if (metaTitle.length == 0) {
+                NSArray<NSString *> *parts = [snapshot[@"mediaName"] componentsSeparatedByString:@" - "];
+                if (parts.count > 1) {
+                    metaArtist = parts.firstObject;
+                    metaTitle = [[parts subarrayWithRange:NSMakeRange(1, parts.count - 1)]
+                                 componentsJoinedByString:@" - "];
+                } else {
+                    metaTitle = snapshot[@"mediaName"];
+                }
+            }
+            NSString *metadata = YTMUFFmpegMetadataArguments(metaTitle, metaArtist, nil);
+            // Cover sidecar written by Downloading.x next to the target.
+            NSURL *coverURL = [[self folderURL] URLByAppendingPathComponent:
+                               [NSString stringWithFormat:@"%@.png", snapshot[@"mediaName"]]];
+            BOOL hasCover = [fm fileExistsAtPath:coverURL.path];
+            NSString *cover = [coverURL.path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
             [fm removeItemAtURL:destinationURL error:nil];
             [YTMUFFmpegLock() lock];
-            returnCode = [MobileFFmpeg execute:
-                          [NSString stringWithFormat:@"-y -i '%@' -c copy '%@'", in, out]];
-            if (returnCode != RETURN_CODE_SUCCESS) {
+            if (hasCover) {
+                returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:
+                    @"-y -i '%@' -i '%@' -map 0:a -map 1:v -c copy -disposition:v attached_pic %@ '%@'",
+                    in, cover, metadata, out]];
+                if (returnCode != RETURN_CODE_SUCCESS) {
+                    [fm removeItemAtURL:destinationURL error:nil];
+                }
+            }
+            if (returnCode != RETURN_CODE_SUCCESS && returnCode != RETURN_CODE_CANCEL) {
+                returnCode = [MobileFFmpeg execute:
+                              [NSString stringWithFormat:@"-y -i '%@' -c copy %@ '%@'", in, metadata, out]];
+            }
+            if (returnCode != RETURN_CODE_SUCCESS && returnCode != RETURN_CODE_CANCEL) {
                 // Segment container may need a re-encode to land in m4a.
                 [fm removeItemAtURL:destinationURL error:nil];
                 returnCode = [MobileFFmpeg execute:
-                              [NSString stringWithFormat:@"-y -i '%@' -c:a aac -b:a 256k -vn '%@'", in, out]];
+                              [NSString stringWithFormat:@"-y -i '%@' -c:a aac -b:a 256k -vn %@ '%@'", in, metadata, out]];
             }
             [YTMUFFmpegLock() unlock];
         }
@@ -564,24 +606,22 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 }
                 success = moved;
             }
-            MBProgressHUD *hud = self.huds[job[@"id"]];
             if (success) {
                 [fm removeItemAtURL:[self partsURLForJob:job] error:nil];
                 [[NSNotificationCenter defaultCenter] postNotificationName:@"ReloadDataNotification" object:nil];
-                [self showDoneHUD:hud];
+                [[YTMUDownloadBanner sharedBanner] showDoneForJobID:job[@"id"] title:job[@"mediaName"]];
                 [self postNotificationForJob:job success:YES];
             } else {
                 [fm removeItemAtURL:destinationURL error:nil];
                 NSInteger retries = [job[@"muxRetries"] integerValue] + 1;
                 job[@"muxRetries"] = @(retries);
-                [self showErrorHUD:hud];
+                [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"] title:job[@"mediaName"] message:nil];
                 [self postNotificationForJob:job success:NO];
                 if (retries >= 3) {
                     // Terminal: do not block the queue forever.
                     [fm removeItemAtURL:[self partsURLForJob:job] error:nil];
                     [self.jobs removeObject:job];
-                    [self.huds removeObjectForKey:job[@"id"]];
-                    [self.owners removeObjectForKey:job[@"id"]];
+                        [self.owners removeObjectForKey:job[@"id"]];
                 } else {
                     // Parts stay on disk; retry on next foregrounding,
                     // rotated behind other jobs so they are not blocked.
@@ -594,7 +634,6 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
                 return;
             }
             [self.jobs removeObject:job];
-            [self.huds removeObjectForKey:job[@"id"]];
             [self.owners removeObjectForKey:job[@"id"]];
             [self saveQueue];
             [self processQueue];
@@ -602,39 +641,19 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
     });
 }
 
-#pragma mark - HUD / notifications
+#pragma mark - Banner / notifications
 
-- (void)updateHUDForJob:(NSDictionary *)job {
-    MBProgressHUD *hud = self.huds[job[@"id"]];
-    if (!hud) return;
-    hud.hidden = (self.jobs.firstObject != job);
-    if (hud.hidden) return;
+- (void)updateBannerForJob:(NSDictionary *)job {
+    if (!job || self.jobs.firstObject != job) return;
     NSUInteger total = [job[@"segments"] count];
     NSUInteger done = total ? [self downloadedCountForJob:job] : 0;
-    hud.mode = MBProgressHUDModeAnnularDeterminate;
-    hud.progress = total ? (float)done / (float)total : 0;
-    hud.detailsLabel.text = total ? [NSString stringWithFormat:@"%d%%", (int)(100.0 * done / total)] : nil;
-    hud.label.text = self.jobs.count > 1
-        ? [NSString stringWithFormat:@"%@ (%lu)", LOC(@"DOWNLOADING"), (unsigned long)self.jobs.count]
-        : LOC(@"DOWNLOADING");
-}
-
-- (void)showDoneHUD:(MBProgressHUD *)hud {
-    if (!hud) return;
-    hud.mode = MBProgressHUDModeCustomView;
-    hud.label.text = LOC(@"DONE");
-    hud.detailsLabel.text = nil;
-    hud.customView = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"checkmark"]];
-    [hud hideAnimated:YES afterDelay:2.0];
-}
-
-- (void)showErrorHUD:(MBProgressHUD *)hud {
-    if (!hud) return;
-    hud.mode = MBProgressHUDModeCustomView;
-    hud.label.text = LOC(@"OOPS");
-    hud.detailsLabel.text = nil;
-    hud.customView = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"xmark"]];
-    [hud hideAnimated:YES afterDelay:3.0];
+    NSString *jobID = job[@"id"];
+    __weak typeof(self) weakSelf = self;
+    [[YTMUDownloadBanner sharedBanner] showProgressForJobID:jobID
+                                                      title:job[@"mediaName"]
+                                                   progress:total ? (float)done / (float)total : 0
+                                                 queueCount:self.jobs.count
+                                              cancelHandler:^{ [weakSelf cancelJobWithID:jobID]; }];
 }
 
 - (void)requestNotificationPermissionIfNeeded {
@@ -650,7 +669,7 @@ static NSString *YTMUDecodeJobID(NSString *encoded) {
 - (void)postNotificationForJob:(NSDictionary *)job success:(BOOL)success {
     NSString *mediaName = [job[@"mediaName"] copy];
     NSString *jobID = [job[@"id"] copy];
-    if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive && self.huds[jobID]) return;
+    if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) return;
     UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
     [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
         BOOL allowed = (settings.authorizationStatus == UNAuthorizationStatusAuthorized ||
@@ -704,7 +723,7 @@ didFinishDownloadingToURL:(NSURL *)location {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSMutableDictionary *live = [self jobWithID:jobID];
         if (!live) return;
-        [self updateHUDForJob:live];
+        [self updateBannerForJob:live];
         if ([self downloadedCountForJob:live] == [live[@"segments"] count] &&
             [live[@"segments"] count] > 0) {
             live[@"status"] = @"ready";
@@ -720,13 +739,13 @@ didFinishDownloadingToURL:(NSURL *)location {
  totalBytesWritten:(int64_t)totalBytesWritten
 totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (now - self.lastHUDUpdate < 0.5) return;
-    self.lastHUDUpdate = now;
+    if (now - self.lastBannerUpdate < 0.5) return;
+    self.lastBannerUpdate = now;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSArray<NSString *> *parts = [downloadTask.taskDescription componentsSeparatedByString:@"|"];
         if (parts.count != 3) return;
         NSMutableDictionary *job = [self jobWithID:YTMUDecodeJobID(parts[0])];
-        if (job) [self updateHUDForJob:job];
+        if (job) [self updateBannerForJob:job];
     });
 }
 
@@ -767,10 +786,9 @@ didCompleteWithError:(NSError *)error {
             }
         }];
         [[NSFileManager defaultManager] removeItemAtURL:[self partsURLForJob:job] error:nil];
-        [self showErrorHUD:self.huds[job[@"id"]]];
+        [[YTMUDownloadBanner sharedBanner] showErrorForJobID:job[@"id"] title:job[@"mediaName"] message:nil];
         [self postNotificationForJob:job success:NO];
         [self.jobs removeObject:job];
-        [self.huds removeObjectForKey:job[@"id"]];
         [self.owners removeObjectForKey:job[@"id"]];
         [self saveQueue];
         [self processQueue];

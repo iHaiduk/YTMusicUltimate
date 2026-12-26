@@ -154,3 +154,8 @@
 "BACKGROUND_DOWNLOAD_DESC" = "Downloads keep going with the screen locked or the app in the background";
 "DOWNLOAD_DONE" = "Download complete";
 "DOWNLOAD_FAILED" = "Download failed";
+"DOWNLOAD_QUEUE_COUNT" = "+%lu in queue";
+"ARTISTS" = "Artists";
+"ALL_SONGS" = "All songs";
+"TRACK_COUNT" = "%lu tracks";
+"UNKNOWN_ARTIST" = "Unknown artist";

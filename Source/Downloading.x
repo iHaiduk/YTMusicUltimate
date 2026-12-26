@@ -1,9 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import "FFMpegDownloader.h"
-#import "Headers/YTUIResources.h"
-#import "Headers/YTMActionSheetController.h"
-#import "Headers/YTMActionRowView.h"
 #import "Headers/YTIPlayerOverlayRenderer.h"
 #import "Headers/YTIPlayerOverlayActionSupportedRenderers.h"
 #import "Headers/YTMNowPlayingViewController.h"
@@ -29,7 +26,6 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
 
 @interface ELMTouchCommandPropertiesHandler : NSObject
 - (void)downloadAudio:(YTPlayerViewController *)playerResponse;
-- (void)downloadCoverImage:(YTPlayerViewController *)playerResponse;
 - (NSString *)getURLFromManifest:(NSURL *)manifest;
 @end
 
@@ -62,28 +58,13 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
     YTPlayerResponse *playerResponse = YTMUPlayerResponse(playerVC);
 
     if (playerResponse) {
-        YTMActionSheetController *sheetController = [%c(YTMActionSheetController) musicActionSheetController];
-        sheetController.sourceView = tapRecognizer.view;
-        [sheetController addHeaderWithTitle:LOC(@"SELECT_ACTION") subtitle:nil];
-
-        [sheetController addAction:[%c(YTActionSheetAction) actionWithTitle:LOC(@"DOWNLOAD_AUDIO") iconImage:[%c(YTUIResources) audioOutline] style:0 handler:^ {
+        // Tap = download audio right away at the best available
+        // quality, cover embedded as metadata. No action sheet.
+        // downloadAudio toggle off keeps the native (Premium) flow.
+        if (YTMU(@"downloadAudio")) {
             [self downloadAudio:playerVC];
-        }]];
-
-        [sheetController addAction:[%c(YTActionSheetAction) actionWithTitle:LOC(@"DOWNLOAD_COVER") iconImage:[%c(YTUIResources) outlineImageWithColor:[UIColor whiteColor]] style:0 handler:^ {
-            [self downloadCoverImage:playerVC];
-        }]];
-
-        [sheetController addAction:[%c(YTActionSheetAction) actionWithTitle:LOC(@"DOWNLOAD_PREMIUM") iconImage:[%c(YTUIResources) downloadOutline] secondaryIconImage:[%c(YTUIResources) youtubePremiumBadgeLight] accessibilityIdentifier:nil handler:^ {
+        } else {
             return %orig;
-        }]];
-
-        if (YTMU(@"downloadAudio") && YTMU(@"downloadCoverImage")) {
-            [sheetController presentFromViewController:playingVC animated:YES completion:nil];
-        } else if (YTMU(@"downloadAudio")) {
-            [self downloadAudio:playerVC];
-        } else if (YTMU(@"downloadCoverImage")) {
-            [self downloadCoverImage:playerVC];
         }
     } else {
         YTAlertView *alertView = [%c(YTAlertView) infoDialog];
@@ -114,6 +95,8 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
     FFMpegDownloader *ffmpeg = [[FFMpegDownloader alloc] init];
     ffmpeg.tempName = videoID.length > 0 ? videoID : [NSString stringWithFormat:@"%@ - %@", author, title];
     ffmpeg.mediaName = [NSString stringWithFormat:@"%@ - %@", author, title];
+    ffmpeg.trackTitle = title;
+    ffmpeg.trackArtist = author;
     ffmpeg.duration = round(playerVC.currentVideoTotalMediaTime);
 
     NSMutableArray *thumbnailsArray = playerResponse.playerData.videoDetails.thumbnail.thumbnailsArray;
@@ -133,7 +116,7 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
                 [alertView show];
                 return;
             }
-            [ffmpeg downloadAudio:extractedURL];
+            ffmpeg.artworkData = imageData;
             if (imageData) {
                 NSURL *documentsURL = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
                 NSURL *folderURL = [documentsURL URLByAppendingPathComponent:@"YTMusicUltimate"];
@@ -141,6 +124,7 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
                 NSURL *coverURL = [folderURL URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ - %@.png", author, title]];
                 [imageData writeToURL:coverURL atomically:YES];
             }
+            [ffmpeg downloadAudio:extractedURL];
         });
     });
 }
@@ -155,7 +139,7 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
 
     // Collect every audio rendition actually present in the manifest, with
     // the BANDWIDTH of the variant streams referencing its group, then pick
-    // by the downloadQuality pref (0=best, 1=medium, 2=low). Group IDs are
+    // always the best rendition present. Group IDs are
     // itag-like (234/233 are the known pair); nothing is assumed beyond what
     // the manifest lists. (Approach of ranking real formats by bitrate
     // follows YouMod's YMFormats.x, GPLv3.)
@@ -181,7 +165,7 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
     }
     if (urlByGroup.count == 0) return nil;
 
-    NSInteger quality = MIN(MAX(YTMUInt(@"downloadQuality"), 0), 2);
+    NSInteger quality = 0; // best available, by design
     NSArray<NSString *> *groups = urlByGroup.allKeys;
     BOOL allHaveBandwidth = YES;
     for (NSString *groupID in groups) if (bandwidthByGroup[groupID].longLongValue <= 0) allHaveBandwidth = NO;
@@ -200,24 +184,6 @@ static YTPlayerResponse *YTMUPlayerResponse(YTPlayerViewController *playerVC) {
     return urlByGroup[groups.firstObject];
 }
 
-%new
-- (void)downloadCoverImage:(YTPlayerViewController *)playerVC {
-    YTPlayerResponse *playerResponse = YTMUPlayerResponse(playerVC);
-    NSMutableArray *thumbnailsArray = playerResponse.playerData.videoDetails.thumbnail.thumbnailsArray;
-    YTIThumbnailDetails_Thumbnail *thumbnail = [thumbnailsArray lastObject];
-    if (thumbnail.URL.length == 0) return;
-    NSString *thumbnailURL = [thumbnail.URL stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"w%u-h%u-", thumbnail.width, thumbnail.width] withString:@"w2048-h2048-"];
-
-    MBProgressHUD *hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
-    hud.mode = MBProgressHUDModeIndeterminate;
-
-    FFMpegDownloader *ffmpeg = [[FFMpegDownloader alloc] init];
-    [ffmpeg downloadImage:[NSURL URLWithString:thumbnailURL]];
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [hud hideAnimated:YES];
-    });
-}
 %end
 
 %ctor {

@@ -1,6 +1,5 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import "MBProgressHUD/MBProgressHUD.h"
 
 // Background audio downloads.
 //
@@ -20,6 +19,11 @@
 // the legacy in-process download path (MobileFFmpeg is global).
 extern NSLock *YTMUFFmpegLock(void);
 
+// FFmpeg -metadata arguments for title/artist/album (empty string when
+// nothing is known). Values are shell-escaped for the single-quoted
+// MobileFFmpeg command line.
+extern NSString *YTMUFFmpegMetadataArguments(NSString *title, NSString *artist, NSString *album);
+
 @interface YTMUBackgroundDownloadManager : NSObject
 
 + (instancetype)sharedManager;
@@ -32,7 +36,8 @@ extern NSLock *YTMUFFmpegLock(void);
                mediaName:(NSString *)mediaName
                 duration:(NSInteger)duration
              playlistURL:(NSString *)playlistURL
-                     hud:(MBProgressHUD *)hud
+                   title:(NSString *)title
+                  artist:(NSString *)artist
                    owner:(id)owner
                 fallback:(void (^)(void))fallback;
 

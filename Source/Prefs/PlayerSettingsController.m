@@ -32,8 +32,8 @@
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 9;
-        case 1: return 3;
+        case 0: return 7;
+        case 1: return 2;
         case 2: return 4;
         case 3: return 2;
         case 4: return 2;
@@ -69,13 +69,11 @@
         
         NSArray *settingsData = @[
             @{@"title": LOC(@"DOWNLOAD_AUDIO"), @"desc": LOC(@"DOWNLOAD_AUDIO_DESC"), @"key": @"downloadAudio"},
-            @{@"title": LOC(@"DOWNLOAD_COVER"), @"desc": LOC(@"DOWNLOAD_COVER_DESC"), @"key": @"downloadCoverImage"},
             @{@"title": LOC(@"PLAYBACK_RATE_BUTTON"), @"desc": LOC(@"PLAYBACK_RATE_BUTTON_DESC"), @"key": @"playbackRateButton"},
             @{@"title": LOC(@"SELECTABLE_LYRICS"), @"desc": LOC(@"SELECTABLE_LYRICS_DESC"), @"key": @"selectableLyrics"},
             @{@"title": LOC(@"VOLBAR"), @"desc": LOC(@"VOLBAR_DESC"), @"key": @"volBar"},
             @{@"title": LOC(@"NO_AUTORADIO"), @"desc": LOC(@"NO_AUTORADIO_DESC"), @"key": @"disableAutoRadio"},
             @{@"title": LOC(@"SKIP_CONTENT_WARNING"), @"desc": LOC(@"SKIP_CONTENT_WARNING_DESC"), @"key": @"skipWarning"},
-            @{@"title": LOC(@"OFFLINE_AUTOPLAY_NEXT"), @"desc": LOC(@"OFFLINE_AUTOPLAY_NEXT_DESC"), @"key": @"offlineAutoplayNext"},
             @{@"title": LOC(@"BACKGROUND_DOWNLOAD"), @"desc": LOC(@"BACKGROUND_DOWNLOAD_DESC"), @"key": @"backgroundDownload"}
         ];
 
@@ -111,19 +109,6 @@
     }
 
     if (indexPath.section == 1 && indexPath.row == 1) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"downloadQualityCell"];
-        cell.textLabel.text = LOC(@"DOWNLOAD_QUALITY");
-        cell.textLabel.adjustsFontSizeToFitWidth = YES;
-
-        UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[LOC(@"QUALITY_BEST"), LOC(@"QUALITY_MEDIUM"), LOC(@"QUALITY_LOW")]];
-        control.selectedSegmentIndex = MIN(MAX(YTMUInt(@"downloadQuality"), 0), 2);
-        [control addTarget:self action:@selector(downloadQualitySelect:) forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = control;
-
-        return cell;
-    }
-
-    if (indexPath.section == 1 && indexPath.row == 2) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"playbackSpeedCell"];
         cell.textLabel.text = LOC(@"PLAYBACK_SPEED");
         cell.textLabel.adjustsFontSizeToFitWidth = YES;
@@ -338,13 +323,11 @@
 - (void)toggleSwitch:(UISwitch *)sender {
     NSArray *settingsData = @[
         @{@"key": @"downloadAudio"},
-        @{@"key": @"downloadCoverImage"},
         @{@"key": @"playbackRateButton"},
         @{@"key": @"selectableLyrics"},
         @{@"key": @"volBar"},
         @{@"key": @"disableAutoRadio"},
         @{@"key": @"skipWarning"},
-        @{@"key": @"offlineAutoplayNext"},
         @{@"key": @"backgroundDownload"},
     ];
 
@@ -369,10 +352,6 @@
 
 - (void)seekTimeSelect:(UISegmentedControl *)sender {
     YTMUSetObject(@(sender.selectedSegmentIndex), @"seekTime");
-}
-
-- (void)downloadQualitySelect:(UISegmentedControl *)sender {
-    YTMUSetObject(@(sender.selectedSegmentIndex), @"downloadQuality");
 }
 
 - (void)sbCategorySelect:(UISegmentedControl *)sender {
