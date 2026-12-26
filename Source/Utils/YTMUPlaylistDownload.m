@@ -1,13 +1,14 @@
 #import "YTMUPlaylistDownload.h"
 #import "YTMUBackgroundDownload.h"
 #import "YTMUDownloadBanner.h"
+#import "YTMUPlayerResolver.h"
+#import <objc/message.h>
 #import "YTMUPrefs.h"
 #import "../Headers/Localization.h"
 #import <UserNotifications/UserNotifications.h>
 
 // Public InnerTube client keys (the same ones the web/iOS clients ship).
 static NSString *const YTMUWebRemixKey = @"AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30";
-static NSString *const YTMUIOSKey = @"AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
 static NSString *const YTMUBatchesDefaultsKey = @"YTMUPlaylistBatches";
 
 #pragma mark - JSON helpers
@@ -459,67 +460,146 @@ static NSString *YTMUBestAudioRendition(NSString *manifest) {
 
 #pragma mark - Resolve one track's stream
 
+static id YTMUProbeValue(id object, NSArray<NSString *> *keys) {
+    if (object == nil) return nil;
+    for (NSString *key in keys) {
+        SEL selector = NSSelectorFromString(key);
+        if ([object respondsToSelector:selector]) {
+            id value = ((id (*)(id, SEL))objc_msgSend)(object, selector);
+            if (value != nil) return value;
+        }
+        @try {
+            id value = [object valueForKey:key];
+            if (value != nil) return value;
+        } @catch (__unused NSException *exception) {}
+    }
+    return nil;
+}
+
+static NSString *YTMUProbeString(id object, NSArray<NSString *> *keys) {
+    id value = YTMUProbeValue(object, keys);
+    return [value isKindOfClass:[NSString class]] && [value length] > 0
+        ? value : nil;
+}
+
+// HLS master manifest -> best audio rendition, via the existing
+// rendition ranking. Completion on the main queue.
++ (void)audioRenditionFromManifestURL:(NSString *)manifestURL
+                           completion:(void (^)(NSString *))completion {
+    NSURL *url = [NSURL URLWithString:manifestURL ?: @""];
+    if (!url) { completion(nil); return; }
+    [[[NSURLSession sharedSession] dataTaskWithURL:url
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *e) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+            ? [(NSHTTPURLResponse *)response statusCode] : 0;
+        NSString *manifest = (data && status >= 200 && status < 300)
+            ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
+            : nil;
+        NSString *rendition = manifest ? YTMUBestAudioRendition(manifest) : nil;
+        NSLog(@"[YTMU] resolve: manifest HTTP %ld rendition=%d",
+              (long)status, rendition.length > 0);
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(rendition); });
+    }] resume];
+}
+
+// Primary path: the app's own player service, exactly like
+// single-track download from the playing track. Unauthenticated
+// InnerTube clients answer LOGIN_REQUIRED / bot-check for most
+// tracks now (verified live), so they are only a last resort.
 + (void)resolveAudioURLForVideoID:(NSString *)videoID
                        completion:(void (^)(NSString *, NSDictionary *,
                                             NSError *))completion {
-    // ANDROID_VR is the client that reliably returns direct audio
-    // format URLs unauthenticated (verified live); IOS would give a
-    // higher-bitrate HLS rendition but currently answers
-    // "Precondition check failed" without attestation, so it is only
-    // a fallback, as is WEB_REMIX.
-    NSArray<NSDictionary *> *clients = @[
-        @{@"url": @"https://www.youtube.com/youtubei/v1/player?key=AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w&prettyPrint=false",
-          @"name": @"28",
-          @"userAgent": @"com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip",
-          @"context": @{@"clientName": @"ANDROID_VR", @"clientVersion": @"1.60.19",
-                        @"deviceMake": @"Oculus", @"deviceModel": @"Quest 3",
-                        @"osName": @"Android", @"osVersion": @"12L",
-                        @"androidSdkVersion": @32, @"hl": @"en", @"gl": @"US"}},
-        @{@"url": [NSString stringWithFormat:
-              @"https://www.youtube.com/youtubei/v1/player?key=%@&prettyPrint=false",
-              YTMUIOSKey],
-          @"name": @"5",
-          @"userAgent": @"com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)",
-          @"context": @{@"clientName": @"IOS", @"clientVersion": @"19.45.4",
-                        @"deviceModel": @"iPhone16,2", @"osName": @"iPhone",
-                        @"osVersion": @"18.1.0.22B83", @"hl": @"en", @"gl": @"US"}},
-        @{@"url": [NSString stringWithFormat:
-              @"https://music.youtube.com/youtubei/v1/player?key=%@&prettyPrint=false",
-              YTMUWebRemixKey],
-          @"name": @"67",
-          @"context": @{@"clientName": @"WEB_REMIX",
-                        @"clientVersion": @"1.20241218.01.00",
-                        @"hl": @"en", @"gl": @"US"}},
-    ];
-    [self resolveVideoID:videoID clients:clients index:0 completion:completion];
+    [YTMUPlayerResolver resolveVideoID:videoID
+                            completion:^(id response, NSError *error) {
+        if (response != nil) {
+            id playerData = YTMUProbeValue(response, @[@"playerData"]) ?: response;
+            id streaming = YTMUProbeValue(playerData, @[@"streamingData"])
+                ?: YTMUProbeValue(response, @[@"streamingData"]);
+            id details = YTMUProbeValue(playerData, @[@"videoDetails"])
+                ?: YTMUProbeValue(response, @[@"videoDetails"]);
+            NSString *manifestURL = YTMUProbeString(streaming,
+                @[@"hlsManifestURL", @"hlsManifestUrl"]);
+            NSMutableDictionary *metadata = [NSMutableDictionary dictionary];
+            NSString *title = YTMUProbeString(details, @[@"title"]);
+            NSString *author = YTMUProbeString(details, @[@"author"]);
+            if (title) metadata[@"title"] = YTMUCleanName(title);
+            if (author) metadata[@"artist"] = YTMUCleanName(author);
+            // lengthSeconds may be a scalar proto field: only read it
+            // when the getter actually returns an object.
+            NSInteger duration = 0;
+            SEL lengthSelector = NSSelectorFromString(@"lengthSeconds");
+            if ([details respondsToSelector:lengthSelector]) {
+                NSMethodSignature *signature =
+                    [details methodSignatureForSelector:lengthSelector];
+                if (signature && signature.methodReturnType[0] == '@') {
+                    id length = ((id (*)(id, SEL))objc_msgSend)(details, lengthSelector);
+                    if ([length respondsToSelector:@selector(integerValue)]) {
+                        duration = [length integerValue];
+                    }
+                }
+            }
+            metadata[@"duration"] = @(duration);
+            if (manifestURL.length > 0) {
+                [self audioRenditionFromManifestURL:manifestURL
+                                         completion:^(NSString *rendition) {
+                    if (rendition.length > 0) {
+                        completion(rendition, metadata, nil);
+                    } else {
+                        [YTMUPlayerResolver invalidateVideoID:videoID];
+                        [self resolveViaInnerTubeVideoID:videoID
+                                              appError:@"resolve: manifest has no audio rendition"
+                                            completion:completion];
+                    }
+                }];
+                return;
+            }
+            NSLog(@"[YTMU] resolve: app response without HLS manifest video=%@",
+                  videoID);
+            [self resolveViaInnerTubeVideoID:videoID
+                                  appError:@"resolve: app response has no HLS manifest"
+                                completion:completion];
+            return;
+        }
+        [self resolveViaInnerTubeVideoID:videoID
+                              appError:error.localizedDescription
+                            completion:completion];
+    }];
 }
 
-+ (void)resolveVideoID:(NSString *)videoID
-               clients:(NSArray<NSDictionary *> *)clients
-                 index:(NSUInteger)index
-            completion:(void (^)(NSString *, NSDictionary *, NSError *))completion {
-    if (index >= clients.count) {
-        completion(nil, nil, [NSError errorWithDomain:@"YTMUPlaylistDownload"
-                                                 code:-2 userInfo:nil]);
-        return;
-    }
-    NSDictionary *client = clients[index];
+// Last resort: one unauthenticated ANDROID_VR player request (the
+// only client that still returns direct audio URLs at all; IOS
+// answers 400 precondition, WEB/WEB_REMIX/TVHTML5 answer UNPLAYABLE
+// or LOGIN_REQUIRED — verified live). One request, no client
+// carousel: repeated unauthenticated attempts only feed the bot
+// check. The error carries the server's actual status/reason.
++ (void)resolveViaInnerTubeVideoID:(NSString *)videoID
+                        appError:(NSString *)appError
+                      completion:(void (^)(NSString *, NSDictionary *,
+                                           NSError *))completion {
     NSDictionary *body = @{
-        @"context": @{@"client": client[@"context"]},
+        @"context": @{@"client": @{
+            @"clientName": @"ANDROID_VR", @"clientVersion": @"1.65.10",
+            @"deviceMake": @"Oculus", @"deviceModel": @"Quest 3",
+            @"osName": @"Android", @"osVersion": @"12L",
+            @"androidSdkVersion": @32, @"hl": @"en", @"gl": @"US"}},
         @"videoId": videoID ?: @"",
         @"playbackContext": @{@"contentPlaybackContext":
                               @{@"html5Preference": @"HTML5_PREF_WANTS"}},
         @"racyCheckOk": @YES, @"contentCheckOk": @YES,
     };
-    NSMutableDictionary *headers = [@{
-        @"X-YouTube-Client-Name": client[@"name"],
-        @"X-YouTube-Client-Version": client[@"context"][@"clientVersion"],
-    } mutableCopy];
-    if (client[@"userAgent"]) headers[@"User-Agent"] = client[@"userAgent"];
-    YTMUPostJSON(client[@"url"], body, headers,
-                 ^(NSDictionary *json, NSError *error) {
+    NSString *url = @"https://www.youtube.com/youtubei/v1/player"
+        @"?key=AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w&prettyPrint=false";
+    YTMUPostJSON(url, body, @{
+        @"X-YouTube-Client-Name": @"28",
+        @"X-YouTube-Client-Version": @"1.65.10",
+        @"User-Agent": @"com.google.android.apps.youtube.vr.oculus/1.65.10 "
+            @"(Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip",
+    }, ^(NSDictionary *json, NSError *error) {
         NSDictionary *streaming = YTMUGet(json, @"streamingData");
-        NSString *status = YTMUGetString(YTMUGet(json, @"playabilityStatus"), @"status");
+        NSString *status = YTMUGetString(YTMUGet(json, @"playabilityStatus"),
+                                         @"status");
+        NSString *reason = YTMUGetString(YTMUGet(json, @"playabilityStatus"),
+                                         @"reason");
         NSDictionary *details = YTMUGet(json, @"videoDetails");
         NSMutableDictionary *metadata = [NSMutableDictionary dictionary];
         if ([YTMUGet(details, @"title") isKindOfClass:[NSString class]]) {
@@ -534,55 +614,42 @@ static NSString *YTMUBestAudioRendition(NSString *manifest) {
         NSString *artwork = YTMUThumbnailURL(YTMUGet(details, @"thumbnail"));
         if (artwork.length > 0) metadata[@"artworkURL"] = artwork;
 
-        if (!streaming || (status.length > 0 && ![status isEqualToString:@"OK"])) {
-            [self resolveVideoID:videoID clients:clients index:index + 1
-                      completion:completion];
-            return;
-        }
-        NSString *manifestURL = YTMUGetString(streaming, @"hlsManifestUrl");
-        if (manifestURL.length > 0) {
-            // Master manifest -> best audio rendition playlist.
-            NSURLSessionDataTask *task = [[NSURLSession sharedSession]
-                dataTaskWithURL:[NSURL URLWithString:manifestURL]
-              completionHandler:^(NSData *data, NSURLResponse *response, NSError *e) {
-                NSString *manifest = data ? [[NSString alloc] initWithData:data
-                    encoding:NSUTF8StringEncoding] : nil;
-                NSString *rendition = manifest ? YTMUBestAudioRendition(manifest) : nil;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (rendition.length > 0) {
-                        completion(rendition, metadata, nil);
-                    } else {
-                        [self resolveVideoID:videoID clients:clients
-                                       index:index + 1 completion:completion];
-                    }
-                });
-            }];
-            [task resume];
-            return;
-        }
-        // Direct adaptive audio: best bitrate, AAC/MP4 preferred so the
-        // mux stays a stream copy into .m4a.
         NSString *bestURL = nil;
         long long bestScore = -1;
-        for (NSDictionary *format in YTMUGet(streaming, @"adaptiveFormats") ?: @[]) {
-            NSString *mime = YTMUGetString(format, @"mimeType") ?: @"";
-            NSString *formatURL = YTMUGetString(format, @"url");
-            if (![mime hasPrefix:@"audio/"] || formatURL.length == 0) continue;
-            id bitrate = YTMUGet(format, @"bitrate");
-            long long score = [bitrate respondsToSelector:@selector(longLongValue)]
-                ? [bitrate longLongValue] : 0;
-            if ([mime containsString:@"mp4"]) score += 1000000;
-            if (score > bestScore) {
-                bestScore = score;
-                bestURL = formatURL;
+        if (streaming && (status.length == 0 ||
+                          [status isEqualToString:@"OK"])) {
+            for (NSDictionary *format in
+                 YTMUGet(streaming, @"adaptiveFormats") ?: @[]) {
+                NSString *mime = YTMUGetString(format, @"mimeType") ?: @"";
+                NSString *formatURL = YTMUGetString(format, @"url");
+                if (![mime hasPrefix:@"audio/"] || formatURL.length == 0) {
+                    continue;
+                }
+                id bitrate = YTMUGet(format, @"bitrate");
+                long long score = [bitrate respondsToSelector:@selector(longLongValue)]
+                    ? [bitrate longLongValue] : 0;
+                if ([mime containsString:@"mp4"]) score += 1000000;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestURL = formatURL;
+                }
             }
         }
         if (bestURL.length > 0) {
+            NSLog(@"[YTMU] resolve: ANDROID_VR direct audio video=%@", videoID);
             completion(bestURL, metadata, nil);
-        } else {
-            [self resolveVideoID:videoID clients:clients index:index + 1
-                      completion:completion];
+            return;
         }
+        NSString *detail = [NSString stringWithFormat:
+            @"%@; ANDROID_VR: %@%@",
+            appError.length > 0 ? appError : @"resolve: app path unavailable",
+            status.length > 0 ? status : @"no response",
+            reason.length > 0
+                ? [NSString stringWithFormat:@" (%@)", reason] : @""];
+        NSLog(@"[YTMU] resolve: failed video=%@ %@", videoID, detail);
+        completion(nil, metadata, [NSError
+            errorWithDomain:@"YTMUPlaylistDownload" code:-2
+                   userInfo:@{NSLocalizedDescriptionKey: detail}]);
     });
 }
 
